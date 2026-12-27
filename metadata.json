@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Ultra Realistic FPS Creator",
+  "description": "Generate hyper-realistic first-person shooter games instantly with advanced graphics, physics, and immersive audio effects.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
