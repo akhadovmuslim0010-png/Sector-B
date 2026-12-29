@@ -1269,7 +1269,9 @@ function normalizePrototype(root: THREE.Object3D, isSoftwareGl: boolean): THREE.
     const center = box.getCenter(new THREE.Vector3());
     root.position.set(-center.x, -box.min.y, -center.z);
   }
+  let hasSkinned = false;
   root.traverse((obj) => {
+    if ((obj as THREE.SkinnedMesh).isSkinnedMesh) hasSkinned = true;
     if ((obj as THREE.Mesh).isMesh) {
       const mesh = obj as THREE.Mesh;
       mesh.castShadow = !isSoftwareGl;
@@ -1294,6 +1296,9 @@ function normalizePrototype(root: THREE.Object3D, isSoftwareGl: boolean): THREE.
       }
     }
   });
+  if (!hasSkinned) {
+    batchStaticGroupMeshes(wrap);
+  }
   return wrap;
 }
 
@@ -1370,6 +1375,10 @@ function placeModel(
   const gy = opts.y ?? getTerrainHeight(opts.x, opts.z);
   clone.position.set(opts.x, gy, opts.z);
   if (opts.rotY) clone.rotation.y = opts.rotY;
+  clone.updateMatrixWorld(true);
+  clone.traverse((o) => {
+    o.matrixAutoUpdate = false;
+  });
   parent.add(clone);
   return clone;
 }
@@ -1428,6 +1437,8 @@ function addInstancedFromProto(
     im.instanceMatrix.needsUpdate = true;
     if (im.instanceColor) im.instanceColor.needsUpdate = true;
     im.computeBoundingSphere();
+    im.matrixAutoUpdate = false;
+    im.updateMatrix();
     parent.add(im);
   }
 }
@@ -2523,7 +2534,7 @@ export async function loadAndPopulateDeltaForceAssets(
   scene.add(root);
 
   const loader = new GLTFLoader();
-  const entries = Object.entries(ASSET_MANIFEST);
+  const entries = Object.entries(ASSET_MANIFEST).filter(([key]) => key !== 'rock');
   const loadedMap = new Map<string, THREE.Group>();
   let doneCount = 0;
 
@@ -2876,6 +2887,11 @@ export async function loadAndPopulateDeltaForceAssets(
         obj.rotation.set(0, rec.rotY, 0);
         const dmgScale = rec.state === 'damaged' ? 0.94 : 1.0;
         obj.scale.setScalar(rec.scale * dmgScale);
+        obj.updateMatrix();
+        obj.updateMatrixWorld(true);
+        obj.traverse((o) => {
+          o.matrixAutoUpdate = false;
+        });
         obj.visible = true;
         activePropMeshes.set(rec.id, { asset: rec.type, obj });
       }
@@ -3064,19 +3080,6 @@ export async function loadAndPopulateDeltaForceAssets(
       });
     }
     addInstancedModels(root, bushProto, placements, isSoftwareGl, false);
-  }
-
-  const rockProto = get('rock');
-  if (rockProto) {
-    const rockT: Array<{ x: number; y: number; z: number; rotY: number; scale: number }> = [];
-    for (let tries = 0; tries < 600 && rockT.length < 110; tries++) {
-      const x = (rand() * 2 - 1) * 245;
-      const z = (rand() * 2 - 1) * 245;
-      if (isOnRoad(x, z)) continue;
-      if (WARFARE_SECTORS.some((s) => Math.hypot(x - s.x, z - s.z) < s.radius + 5)) continue;
-      rockT.push({ x, y: getTerrainHeight(x, z), z, rotY: rand() * Math.PI * 2, scale: 0.9 + rand() * 2.2 });
-    }
-    addInstancedFromProto(root, rockProto, rockT, isSoftwareGl, false);
   }
 
   return { root, interiorController };

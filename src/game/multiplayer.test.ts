@@ -23,6 +23,14 @@ import {
   type PlayerNetState,
 } from './multiplayer';
 import { MultiplayerRoomManager } from './roomProtocol';
+import {
+  ENEMY_CORPSE_DESPAWN_SEC,
+  HEALTH_REGEN_DELAY_SEC,
+  HEALTH_REGEN_PER_SEC,
+  WEAPON_DROP_DESPAWN_SEC,
+  shouldDespawnDeadEnemy,
+  stepHealthRegen,
+} from './rules';
 import { getTranslations, localizeMpError } from './i18n';
 
 function makePlayer(id: string, name: string, x = 0, z = 0): PlayerNetState {
@@ -302,46 +310,58 @@ test('MultiplayerRoomManager syncs late joiners, promotes new leader on disconne
     };
   };
 
-  // Player 1 joins public lobby -> becomes host
+  // Player 1 joins public 3-player lobby -> becomes host
   const j1 = rm.joinRoom({
     clientId: 'p1',
     mode: 'public',
+    targetPlayers: 3,
     reconnectKey: 'rk-1',
     playerState: makePlayer('p1', 'Rəşad', 1, 2),
     send: makeSender('p1'),
     nowMs: 1000,
   });
   assert.equal(j1.ok, true);
-  if (j1.ok) assert.equal(j1.role, 'host');
+  if (j1.ok) {
+    assert.equal(j1.role, 'host');
+    assert.equal(j1.inLobby, true);
+  }
 
-  // Player 2 joins -> client
+  // Player 2 joins -> client (still waiting 2/3)
   const j2 = rm.joinRoom({
     clientId: 'p2',
     mode: 'public',
+    targetPlayers: 3,
     reconnectKey: 'rk-2',
     playerState: makePlayer('p2', 'Murad', 4, 5),
     send: makeSender('p2'),
     nowMs: 1100,
   });
   assert.equal(j2.ok, true);
-  if (j2.ok) assert.equal(j2.role, 'client');
+  if (j2.ok) {
+    assert.equal(j2.role, 'client');
+    assert.equal(j2.inLobby, true);
+  }
 
-  // Player 3 joins LATER -> Player 1 & Player 2 must BOTH see Player 3 immediately
+  // Player 3 joins LATER -> 3/3 fills lobby -> match_start fires for ALL players and all 3 see each other
   const j3 = rm.joinRoom({
     clientId: 'p3',
     mode: 'public',
+    targetPlayers: 3,
     reconnectKey: 'rk-3',
     playerState: makePlayer('p3', 'Orxan', 9, 8),
     send: makeSender('p3'),
     nowMs: 1200,
   });
   assert.equal(j3.ok, true);
+  if (j3.ok) assert.equal(j3.started, true);
   for (const id of ['p1', 'p2', 'p3']) {
     const syncs = (inbox.get(id) ?? []).filter((m) => m.type === 'players_sync');
     const latest = syncs[syncs.length - 1];
     assert.ok(latest);
     const names = (latest.players as PlayerNetState[]).map((p) => p.name).sort();
     assert.deepEqual(names, ['Murad', 'Orxan', 'Rəşad']);
+    const startMsg = (inbox.get(id) ?? []).find((m) => m.type === 'match_start');
+    assert.ok(startMsg, `expected match_start for ${id}`);
   }
 
   // Player 3 switches network (reconnects with same reconnectKey 'rk-3' and new socket 'p3b')
@@ -402,4 +422,67 @@ test('MultiplayerRoomManager syncs late joiners, promotes new leader on disconne
   const pruned = rm.pruneStale(30000, 10000);
   assert.equal(pruned.length, 2); // p2 & p3b both silent > 10s
   assert.equal(rm.getStats().rooms, 0);
+});
+
+test('public lobby switches between 2/3/4 queues, isolates started matches, and auto-starts when target count reached', () => {
+  const rm = new MultiplayerRoomManager();
+  const inbox = new Map<string, Array<Record<string, unknown>>>();
+  const makeSender = (id: string) => {
+    inbox.set(id, []);
+    return (pkt: Record<string, unknown>) => {
+      inbox.get(id)?.push(pkt);
+    };
+  };
+
+  // A starts in 2-player lobby, B starts in 4-player lobby
+  const a = rm.joinRoom({ clientId: 'a', mode: 'public', targetPlayers: 2, playerState: makePlayer('a', 'Əli'), send: makeSender('a') });
+  const b = rm.joinRoom({ clientId: 'b', mode: 'public', targetPlayers: 4, playerState: makePlayer('b', 'Vəli'), send: makeSender('b') });
+  assert.equal(a.ok && a.inLobby, true);
+  assert.equal(b.ok && b.inLobby, true);
+  assert.deepEqual(rm.getLobbyCounts(), { 2: 1, 3: 0, 4: 1 });
+
+  // B switches from 4 -> 2, meeting A -> auto-starts immediately!
+  assert.equal(rm.setLobbySize('b', 2), true);
+  assert.deepEqual(rm.getLobbyCounts(), { 2: 0, 3: 0, 4: 0 });
+  assert.ok((inbox.get('a') ?? []).some((m) => m.type === 'match_start'));
+  assert.ok((inbox.get('b') ?? []).some((m) => m.type === 'match_start'));
+
+  // C joins 2-player lobby AFTER A+B started -> gets fresh waiting room without disturbing A+B
+  const c = rm.joinRoom({ clientId: 'c', mode: 'public', targetPlayers: 2, playerState: makePlayer('c', 'Həsən'), send: makeSender('c') });
+  assert.equal(c.ok && c.inLobby, true);
+  assert.equal(rm.getStats().rooms, 2);
+  assert.deepEqual(rm.getLobbyCounts(), { 2: 1, 3: 0, 4: 0 });
+});
+
+test('stepHealthRegen waits 10s without damage then heals 5x slower (2 HP/s) up to maxHp', () => {
+  assert.equal(HEALTH_REGEN_DELAY_SEC, 10);
+  assert.equal(HEALTH_REGEN_PER_SEC, 2);
+
+  // Under 10 seconds -> no healing
+  const early = stepHealthRegen(55, 100, 9.2, 0.5);
+  assert.equal(early.hp, 55);
+  assert.equal(early.healed, false);
+
+  // Crossing 10 seconds -> starts healing smoothly at 2 HP/s
+  const healed = stepHealthRegen(55, 100, 10.0, 1.0);
+  assert.equal(healed.hp, 57);
+  assert.equal(healed.healed, true);
+
+  // Clamped at maxHp
+  const full = stepHealthRegen(98, 100, 12, 5);
+  assert.equal(full.hp, 100);
+
+  // Dead player never regenerates
+  const dead = stepHealthRegen(0, 100, 15, 2);
+  assert.equal(dead.hp, 0);
+  assert.equal(dead.healed, false);
+});
+
+test('dead enemies and dropped weapons despawn after 10 seconds', () => {
+  assert.equal(ENEMY_CORPSE_DESPAWN_SEC, 10);
+  assert.equal(WEAPON_DROP_DESPAWN_SEC, 10);
+  assert.equal(shouldDespawnDeadEnemy('red', true, 12), false);
+  assert.equal(shouldDespawnDeadEnemy('red', false, 9.9), false);
+  assert.equal(shouldDespawnDeadEnemy('red', false, 10.0), true);
+  assert.equal(shouldDespawnDeadEnemy('blu', false, 15), false);
 });

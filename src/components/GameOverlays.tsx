@@ -10,6 +10,7 @@ import {
   NICKNAME_MAX_LEN,
   sanitizeNickname,
   validateNickname,
+  type LobbySize,
   type MpSnapshot,
 } from '../game/multiplayer';
 import type { PerfMode, PerfTier } from '../game/perfGovernor';
@@ -39,6 +40,7 @@ interface GameOverlaysProps {
   onChangeNickname: (name: string) => void;
   onStart: () => void;
   onJoinPublic: () => void;
+  onSetLobbySize: (size: LobbySize) => void;
   onHostPrivate: () => void;
   onJoinPrivate: (code: string) => void;
   onResume: () => void;
@@ -63,6 +65,7 @@ export function GameOverlays({
   onChangeNickname,
   onStart,
   onJoinPublic,
+  onSetLobbySize,
   onHostPrivate,
   onJoinPrivate,
   onResume,
@@ -251,6 +254,129 @@ export function GameOverlays({
             <div className="mt-2 h-[3px] w-32 bg-amber-500" />
           </div>
 
+          {mp.inLobby && mp.mode === 'public' ? (
+            <div
+              data-testid="public-lobby-panel"
+              className="pointer-events-auto flex w-full flex-col gap-3 border border-amber-400/40 bg-zinc-950/88 p-4 shadow-2xl sm:p-5"
+            >
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-amber-400" />
+                  <span className="font-display text-xl font-bold tracking-[0.12em] text-white">
+                    {t.mp.lobbyTitle}
+                  </span>
+                </div>
+                <span
+                  data-testid="lobby-count-badge"
+                  className="font-mono-hud border border-amber-400/45 bg-amber-500/15 px-2.5 py-0.5 text-xs font-bold tracking-wider text-amber-300 tabular-nums"
+                >
+                  {mp.lobbyPlayers.length} / {mp.lobbyTarget}
+                </span>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <span className="font-mono-hud text-[10px] font-semibold tracking-[0.16em] text-zinc-400">
+                  {t.mp.lobbyPlayersLabel}
+                </span>
+                <div className="grid grid-cols-3 gap-1.5" role="group" aria-label={t.mp.lobbyPlayersLabel}>
+                  {([2, 3, 4] as const).map((size) => {
+                    const selected = mp.lobbyTarget === size;
+                    const waiting = mp.lobbyCounts[size] ?? 0;
+                    return (
+                      <button
+                        key={size}
+                        type="button"
+                        data-lobby-size={size}
+                        aria-pressed={selected}
+                        onClick={() => onSetLobbySize(size)}
+                        className={`flex min-h-[44px] cursor-pointer flex-col items-center justify-center border font-display text-lg font-bold tracking-wider transition-colors ${
+                          selected
+                            ? 'border-amber-400 bg-amber-500 text-zinc-950'
+                            : 'border-white/20 bg-zinc-900/80 text-zinc-200 hover:border-amber-400/50 hover:text-white'
+                        }`}
+                      >
+                        <span className="leading-none">{size}</span>
+                        {waiting > 0 && (
+                          <span
+                            className={`font-mono-hud mt-0.5 text-[9px] font-semibold leading-none tabular-nums ${
+                              selected ? 'text-zinc-900/80' : 'text-amber-300/90'
+                            }`}
+                          >
+                            {waiting}/{size}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                {Array.from({ length: mp.lobbyTarget }).map((_, idx) => {
+                  const p = mp.lobbyPlayers[idx];
+                  if (p) {
+                    const isSelf = p.id === mp.peerId;
+                    return (
+                      <div
+                        key={p.id}
+                        data-testid="lobby-player-slot"
+                        className={`flex min-h-[38px] items-center justify-between border px-3 py-1.5 font-mono-hud text-xs ${
+                          isSelf
+                            ? 'border-sky-400/50 bg-sky-500/12 text-white'
+                            : 'border-white/15 bg-black/40 text-zinc-200'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 font-semibold tracking-wide">
+                          <User className={`h-3.5 w-3.5 ${isSelf ? 'text-sky-300' : 'text-amber-400'}`} />
+                          {p.name}
+                        </span>
+                        {p.isHost && (
+                          <span className="text-[9px] font-bold tracking-[0.16em] text-amber-300">
+                            {t.pause.host}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div
+                      key={`empty-${idx}`}
+                      className="flex min-h-[38px] items-center gap-2 border border-dashed border-white/15 bg-black/25 px-3 py-1.5 font-mono-hud text-[11px] tracking-wider text-zinc-500"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin text-zinc-500" />
+                      <span>{t.mp.lobbyWaitingSlot}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="font-mono-hud flex items-center justify-between gap-2 pt-0.5 text-[11px] tracking-wider text-amber-300">
+                <span className="flex items-center gap-1.5">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  {mp.lobbyPlayers.length >= mp.lobbyTarget
+                    ? t.mp.lobbyStarting
+                    : t.mp.lobbyWaitingMore
+                        .replace('{count}', String(mp.lobbyPlayers.length))
+                        .replace('{target}', String(mp.lobbyTarget))}
+                </span>
+              </div>
+
+              {mp.errorMessage && mpError && (
+                <div className="font-mono-hud border-l-2 border-red-500 bg-zinc-950/85 px-2.5 py-1.5 text-[11px] text-red-300">
+                  {mpError}
+                </div>
+              )}
+
+              <button
+                type="button"
+                data-testid="lobby-leave-btn"
+                onClick={onReturnTitle}
+                className="min-h-[42px] w-full cursor-pointer border border-white/20 bg-white/5 font-display text-sm font-bold tracking-[0.14em] text-zinc-200 transition-colors hover:border-red-400/50 hover:bg-red-500/15 hover:text-white"
+              >
+                {t.mp.lobbyLeave}
+              </button>
+            </div>
+          ) : (
           <div className="pointer-events-auto flex w-full flex-col gap-2">
             {/* Nickname / Callsign required for multiplayer */}
             <div className="flex flex-col gap-1">
@@ -325,7 +451,7 @@ export function GameOverlays({
                 {t.title.publicRoom}
               </span>
               <span className="font-mono-hud text-[10px] font-semibold tracking-widest text-zinc-900/80">
-                P2P
+                {t.mp.lobbyBadge}
               </span>
             </button>
 
@@ -450,6 +576,7 @@ export function GameOverlays({
               )}
             </div>
           </div>
+          )}
         </div>
 
         {/* Flat single-line control hint in bottom safe margin */}

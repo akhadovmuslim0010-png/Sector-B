@@ -215,6 +215,13 @@ export interface TranslationBundle {
   sectors: Record<'A' | 'B' | 'C' | 'D' | 'E' | 'F', { name: string; label: string }>;
   mp: {
     publicRoomCode: string;
+    lobbyBadge: string;
+    lobbyTitle: string;
+    lobbyPlayersLabel: string;
+    lobbyWaitingSlot: string;
+    lobbyWaitingMore: string;
+    lobbyStarting: string;
+    lobbyLeave: string;
     errors: Record<MpMessageKey, string>;
   };
 }
@@ -473,6 +480,13 @@ const AZ: TranslationBundle = {
   },
   mp: {
     publicRoomCode: 'ÜMUMİ',
+    lobbyBadge: 'LOBİ',
+    lobbyTitle: 'ÜMUMİ LOBİ',
+    lobbyPlayersLabel: 'OYUNÇU SAYI',
+    lobbyWaitingSlot: 'Gözlənilir...',
+    lobbyWaitingMore: 'Oyunçular yığılır ({count}/{target})',
+    lobbyStarting: 'Oyun başlayır...',
+    lobbyLeave: 'LOBİDƏN ÇIX',
     errors: {
       noBrowser: 'Brauzer mühiti tapılmadı',
       cdnTimeout: 'Şəbəkə modulu yüklənmədi',
@@ -747,6 +761,13 @@ const TR: TranslationBundle = {
   },
   mp: {
     publicRoomCode: 'GENEL',
+    lobbyBadge: 'LOBİ',
+    lobbyTitle: 'GENEL LOBİ',
+    lobbyPlayersLabel: 'OYUNCU SAYISI',
+    lobbyWaitingSlot: 'Bekleniyor...',
+    lobbyWaitingMore: 'Oyuncular toplanıyor ({count}/{target})',
+    lobbyStarting: 'Oyun başlıyor...',
+    lobbyLeave: 'LOBİDEN ÇIK',
     errors: {
       noBrowser: 'Tarayıcı ortamı bulunamadı',
       cdnTimeout: 'Ağ modülü yüklenemedi',
@@ -1021,6 +1042,13 @@ const EN: TranslationBundle = {
   },
   mp: {
     publicRoomCode: 'PUBLIC',
+    lobbyBadge: 'LOBBY',
+    lobbyTitle: 'PUBLIC LOBBY',
+    lobbyPlayersLabel: 'PLAYER COUNT',
+    lobbyWaitingSlot: 'Waiting...',
+    lobbyWaitingMore: 'Waiting for players ({count}/{target})',
+    lobbyStarting: 'Starting match...',
+    lobbyLeave: 'LEAVE LOBBY',
     errors: {
       noBrowser: 'Browser environment unavailable',
       cdnTimeout: 'Network module timed out',
@@ -1295,6 +1323,13 @@ const RU: TranslationBundle = {
   },
   mp: {
     publicRoomCode: 'ОБЩАЯ',
+    lobbyBadge: 'ЛОББИ',
+    lobbyTitle: 'ОБЩЕЕ ЛОББИ',
+    lobbyPlayersLabel: 'ЧИСЛО ИГРОКОВ',
+    lobbyWaitingSlot: 'Ожидание...',
+    lobbyWaitingMore: 'Сбор игроков ({count}/{target})',
+    lobbyStarting: 'Запуск игры...',
+    lobbyLeave: 'ВЫЙТИ ИЗ ЛОББИ',
     errors: {
       noBrowser: 'Браузерная среда недоступна',
       cdnTimeout: 'Истекло время загрузки сетевого модуля',

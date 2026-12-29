@@ -4,6 +4,7 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import type { AttachmentSlot, WeaponLoadout } from './loadout';
 import { DEFAULT_LOADOUTS, sanitizeWeaponLoadout } from './loadout';
 import type { GameTextureSet } from './textures';
+import { batchStaticGroupMeshes } from './meshBatching';
 import type { EnemyArchetype, Team, WeaponId } from './types';
 import {
   applyWeaponCamo,
@@ -357,6 +358,10 @@ export function loadAllGameAssets(): Promise<LoadedGameAssets> {
   return cachedPromise;
 }
 
+const _tpWeaponMatCache = new WeakMap<THREE.Material, THREE.MeshStandardMaterial>();
+let _tpGlassAmberMat: THREE.MeshStandardMaterial | null = null;
+let _tpGlassBlueMat: THREE.MeshStandardMaterial | null = null;
+
 /**
  * Upgrade imported GLB weapon materials to ray-tracing-grade MeshPhysicalMaterial PBR
  * surfaces with specular clearcoat, crisp Fresnel metallic contrast, and PMREM environment highlights.
@@ -376,32 +381,57 @@ function enhanceWeaponMaterials(root: THREE.Object3D, castShadow: boolean, first
     if (matName.startsWith('g18_phys')) return;
 
     if (matName.includes('glass')) {
-      mesh.material = firstPerson
-        ? new THREE.MeshPhysicalMaterial({
-            color: matName.includes('amber') ? 0xd9a05b : 0x99b8cc,
-            metalness: 0.1,
-            roughness: 0.05,
-            transparent: true,
-            opacity: matName.includes('amber') ? 0.5 : 0.22,
-            clearcoat: 1.0,
-            clearcoatRoughness: 0.06,
-            ior: 1.52,
-            reflectivity: 0.95,
-            envMapIntensity: 1.45,
-            depthWrite: false,
-          })
-        : new THREE.MeshStandardMaterial({
-            color: matName.includes('amber') ? 0xd9a05b : 0x99b8cc,
+      if (firstPerson) {
+        mesh.material = new THREE.MeshPhysicalMaterial({
+          color: matName.includes('amber') ? 0xd9a05b : 0x99b8cc,
+          metalness: 0.1,
+          roughness: 0.05,
+          transparent: true,
+          opacity: matName.includes('amber') ? 0.5 : 0.22,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.06,
+          ior: 1.52,
+          reflectivity: 0.95,
+          envMapIntensity: 1.45,
+          depthWrite: false,
+        });
+      } else if (matName.includes('amber')) {
+        if (!_tpGlassAmberMat) {
+          _tpGlassAmberMat = new THREE.MeshStandardMaterial({
+            color: 0xd9a05b,
             metalness: 0.15,
             roughness: 0.12,
             transparent: true,
             opacity: 0.3,
             depthWrite: false,
           });
+        }
+        mesh.material = _tpGlassAmberMat;
+      } else {
+        if (!_tpGlassBlueMat) {
+          _tpGlassBlueMat = new THREE.MeshStandardMaterial({
+            color: 0x99b8cc,
+            metalness: 0.15,
+            roughness: 0.12,
+            transparent: true,
+            opacity: 0.3,
+            depthWrite: false,
+          });
+        }
+        mesh.material = _tpGlassBlueMat;
+      }
       return;
     }
 
-    // Third-person NPC weapons & grenades use fast MeshStandardMaterial instead of heavy clearcoat shaders
+    if (!firstPerson) {
+      const cached = _tpWeaponMatCache.get(srcMat);
+      if (cached) {
+        mesh.material = cached;
+        return;
+      }
+    }
+
+    // Third-person NPC weapons & grenades use cached MeshStandardMaterial instead of heavy clearcoat shaders
     const mat = firstPerson
       ? new THREE.MeshPhysicalMaterial({
           name: srcMat.name,
@@ -473,6 +503,9 @@ function enhanceWeaponMaterials(root: THREE.Object3D, castShadow: boolean, first
       mat.metalness = srcMat.metalness;
       mat.roughness = srcMat.roughness;
       mat.envMapIntensity = envBoost * 0.7;
+    }
+    if (!firstPerson) {
+      _tpWeaponMatCache.set(srcMat, mat);
     }
     mesh.material = mat;
   });
@@ -1205,7 +1238,10 @@ function solveMixamoArmIK(
 ): void {
   const { arm, foreArm, hand } = rig;
   if (!arm.parent) return;
-  arm.parent.updateMatrixWorld(true);
+  // Update only the exact 3-bone chain and its ancestors (skipping unrelated siblings & 15+ finger bones!)
+  arm.updateWorldMatrix(true, false);
+  foreArm.updateWorldMatrix(false, false);
+  hand.updateWorldMatrix(false, false);
 
   arm.getWorldPosition(_vA); // S = shoulder
   foreArm.getWorldPosition(_vB);
@@ -1253,7 +1289,8 @@ function solveMixamoArmIK(
   _qC.setFromRotationMatrix(_mBasis);
   arm.parent.getWorldQuaternion(_qA);
   arm.quaternion.copy(_qA).invert().multiply(_qC);
-  arm.updateMatrixWorld(true);
+  arm.updateWorldMatrix(false, false);
+  foreArm.updateWorldMatrix(false, false);
 
   // 2) Aim forearm (+Y bone axis) straight from Elbow toward Target wrist using twist-free orthonormal basis
   foreArm.getWorldPosition(_vF);
@@ -1271,14 +1308,14 @@ function solveMixamoArmIK(
     }
     arm.getWorldQuaternion(_qA);
     foreArm.quaternion.copy(_qA).invert().multiply(_qC);
-    foreArm.updateMatrixWorld(true);
+    foreArm.updateWorldMatrix(false, false);
   }
 
   // 3) Orient hand to align cleanly with grip when requested
   if (handWorldQuat) {
     foreArm.getWorldQuaternion(_qA);
     hand.quaternion.copy(_qA).invert().multiply(handWorldQuat);
-    hand.updateMatrixWorld(true);
+    hand.updateWorldMatrix(false, false);
   }
 }
 
@@ -1392,6 +1429,8 @@ export function createRealSoldierRig(
   modelPivot.add(weaponPivot);
 
   const builtGun = cloneAndAssembleWeapon(assets, 'm4a1x', textures, false, false);
+  batchStaticGroupMeshes(builtGun.assembly, { excludeRoots: new Set([builtGun.magGroup]) });
+  batchStaticGroupMeshes(builtGun.magGroup);
   // Subtle scale up for crisp third-person silhouette readability across the street
   builtGun.assembly.scale.setScalar(1.06 * scaleMul);
   weaponRecoilGroup.add(builtGun.assembly);
@@ -1572,9 +1611,11 @@ export function createRealSoldierRig(
 
     // 2. Drop Hips in world space and bend legs via 2-bone IK (skip expensive leg IK & extra matrix syncs at far LOD 2)
     if (lodLevel < 2 || curCrouchFactor > 0.008) {
-      modelPivot.updateMatrixWorld(true);
+      modelPivot.updateWorldMatrix(true, false);
     }
     if (lodLevel < 2 && curCrouchFactor > 0.008 && hips && leftLeg && rightLeg) {
+      leftLeg.hand.updateWorldMatrix(true, false);
+      rightLeg.hand.updateWorldMatrix(true, false);
       modelPivot.getWorldQuaternion(_qA);
       leftLeg.hand.getWorldPosition(_leftFootGoal);
       leftLeg.hand.getWorldQuaternion(_leftFootQuat);
@@ -1595,7 +1636,7 @@ export function createRealSoldierRig(
         hips.parent.worldToLocal(_hipsWorld);
         hips.position.copy(_hipsWorld);
       }
-      hips.updateMatrixWorld(true);
+      hips.updateWorldMatrix(false, false);
 
       // Knees bend naturally forward (-Z in modelPivot space) and slightly outward
       _poleL.set(-0.26, 0.22, -1).normalize().applyQuaternion(_qA);
@@ -1627,9 +1668,11 @@ export function createRealSoldierRig(
       }
     }
 
-    // 4. Sync rifle shoulder mount and raycast hitboxes to LIVE real skeletal bones!
+    // 4. Sync rifle shoulder mount and raycast hitboxes to LIVE real skeletal bones (ancestor-only updates!)
     if (lodLevel < 2) {
-      modelPivot.updateMatrixWorld(true);
+      if (hips) hips.updateWorldMatrix(true, false);
+      if (head) head.updateWorldMatrix(true, false);
+      if (rightArm && curCrouchFactor > 0.01) rightArm.arm.updateWorldMatrix(true, false);
     }
     let shoulderY = (1.38 - curReloadDip * 0.16) * scaleMul;
     let shoulderZ = -0.17 * scaleMul;
@@ -2067,4 +2110,33 @@ export function createRealGrenadeMesh(assets: LoadedGameAssets): THREE.Group {
   g.scale.setScalar(1.45);
   enhanceWeaponMaterials(g, true);
   return g;
+}
+
+const _droppedWeaponProtoCache = new WeakMap<LoadedGameAssets, THREE.Group>();
+
+/**
+ * Create a lightweight real M4A1 ground-drop clone sharing cached PBR materials
+ * and geometries (no shadow casting, frustum culling enabled) for high FPS.
+ */
+export function createDroppedWeaponMesh(
+  assets: LoadedGameAssets,
+  textures: GameTextureSet
+): THREE.Group {
+  let proto = _droppedWeaponProtoCache.get(assets);
+  if (!proto) {
+    const built = cloneAndAssembleWeapon(assets, 'm4a1x', textures, false, false);
+    proto = built.assembly;
+    proto.scale.setScalar(1.06);
+    proto.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const mesh = obj as THREE.Mesh;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+        mesh.frustumCulled = true;
+      }
+    });
+    batchStaticGroupMeshes(proto);
+    _droppedWeaponProtoCache.set(assets, proto);
+  }
+  return proto.clone(true);
 }

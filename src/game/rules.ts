@@ -4,6 +4,7 @@ import {
   type HapticEventKind,
   type RectCollider,
   type SurfaceType,
+  type Team,
   type WeaponSpec,
   WORLD_BOUNDS,
 } from './types';
@@ -209,6 +210,43 @@ export function applyArmorDamage(
     ap: Math.max(0, nextAp),
     armorBroken,
   };
+}
+
+export const HEALTH_REGEN_DELAY_SEC = 10;
+export const HEALTH_REGEN_PER_SEC = 2;
+export const ENEMY_CORPSE_DESPAWN_SEC = 10;
+export const WEAPON_DROP_DESPAWN_SEC = 10;
+
+/**
+ * Dead enemy bodies are removed from the battlefield after `despawnSec` seconds.
+ */
+export function shouldDespawnDeadEnemy(
+  team: Team,
+  alive: boolean,
+  koTimer: number,
+  despawnSec = ENEMY_CORPSE_DESPAWN_SEC
+): boolean {
+  return team === 'red' && !alive && koTimer >= despawnSec;
+}
+
+/**
+ * Regenerate player health smoothly after remaining undamaged for `delaySec` seconds.
+ */
+export function stepHealthRegen(
+  hp: number,
+  maxHp: number,
+  timeSinceDamage: number,
+  dt: number,
+  delaySec = HEALTH_REGEN_DELAY_SEC,
+  regenPerSec = HEALTH_REGEN_PER_SEC
+): { hp: number; timeSinceDamage: number; healed: boolean } {
+  const safeDt = Math.max(0, dt);
+  const nextTimer = Math.max(0, timeSinceDamage) + safeDt;
+  if (hp <= 0 || hp >= maxHp || nextTimer < delaySec || safeDt === 0) {
+    return { hp, timeSinceDamage: nextTimer, healed: false };
+  }
+  const nextHp = Math.min(maxHp, hp + Math.max(0, regenPerSec) * safeDt);
+  return { hp: nextHp, timeSinceDamage: nextTimer, healed: nextHp > hp };
 }
 
 /**

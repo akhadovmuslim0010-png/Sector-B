@@ -38,12 +38,14 @@ import {
   offlineMpSnapshot,
   projectNameplateToScreen,
   validateNickname,
+  type LobbySize,
   type MpSnapshot,
   type NpcAnimState,
   type NpcNetState,
   type PlayerNetState,
 } from './multiplayer';
 import {
+  createDroppedWeaponMesh,
   createRealGrenadeMesh,
   createRealSoldierRig,
   createRealViewmodelRig,
@@ -78,6 +80,7 @@ import {
   createSkyDome,
   createWreckedCar,
 } from './models';
+import { batchStaticGroupMeshes, freezeStaticTree } from './meshBatching';
 import {
   AI_CONSTANTS,
   applyArmorDamage,
@@ -109,10 +112,14 @@ import {
   SPRINT_FIRE_LOCK_SEC,
   resolvePlayerSprintState,
   countOwnedSectors,
+  ENEMY_CORPSE_DESPAWN_SEC,
   hasCapturedAllSectors,
   pickNextUncapturedSector,
+  shouldDespawnDeadEnemy,
   stepCaptureProgress,
+  stepHealthRegen,
   stepSectorCapture,
+  WEAPON_DROP_DESPAWN_SEC,
   type AiBehaviorState,
   type CoverSpot,
   type SwatRole,
@@ -267,6 +274,7 @@ interface ActorEntity {
   netIsReloading?: boolean;
   netSwatRole?: SwatRole;
   netPrevAttack?: boolean;
+  inView?: boolean;
 }
 
 interface RemotePlayerEntity {
@@ -300,11 +308,31 @@ interface RemotePlayerEntity {
   lastHpPct: number;
   lastAlive: boolean;
   lastVisible: boolean;
+  inView?: boolean;
 }
 
 interface WeaponState {
   ammo: number;
   reserve: number;
+}
+
+interface DroppedWeaponEntity {
+  mesh: THREE.Group;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  rotX: number;
+  rotY: number;
+  rotZ: number;
+  rx: number;
+  rz: number;
+  groundY: number;
+  restRoll: number;
+  grounded: boolean;
+  life: number;
 }
 
 const BEST_SCORE_KEY = 'sektor_b_best_score_v1';
@@ -429,6 +457,15 @@ export class FpsGameEngine {
   private _lowLightingMats: THREE.MeshStandardMaterial[] = [];
   private _lowLightingCacheDirty = true;
   private _beaconLastHex: number[] = [];
+  private _frustum = new THREE.Frustum();
+  private _projScreenMat = new THREE.Matrix4();
+  private _actorSphere = new THREE.Sphere();
+  private shadowUpdateTimer = 1;
+  private lastShadowSnapX = Infinity;
+  private lastShadowSnapZ = Infinity;
+  private lastFireLightCheckX = Infinity;
+  private lastFireLightCheckZ = Infinity;
+  private lastDrawCalls = 0;
   private _redIds: string[] = [];
   private _redDists: Record<string, number> = {};
   private _bluIds: string[] = [];
@@ -441,6 +478,7 @@ export class FpsGameEngine {
 
   private actors: ActorEntity[] = [];
   private allHitboxes: THREE.Mesh[] = [];
+  private droppedWeapons: DroppedWeaponEntity[] = [];
   private remotePlayers = new Map<string, RemotePlayerEntity>();
   private remoteHitboxes: THREE.Mesh[] = [];
   private nameplateLayer: HTMLDivElement | null = null;
@@ -485,6 +523,7 @@ export class FpsGameEngine {
   private maxHp = 100;
   private ap = 50;
   private maxAp = 50;
+  private timeSinceDamage = 0;
   private crouching = false;
   private sprinting = false;
   private ads = false;
@@ -759,6 +798,11 @@ export class FpsGameEngine {
           npc.netState = 'dead';
           npc.rig.muzzleSprite.material.opacity = 0;
           if (npc.team === 'red') {
+            this.spawnDroppedWeapon(npc);
+          } else {
+            npc.rig.weaponPivot.visible = false;
+          }
+          if (npc.team === 'red') {
             if (msg.shooterId === this.mp.getPeerId()) {
               this.kills += 1;
               if (msg.headshot) this.headshots += 1;
@@ -796,6 +840,11 @@ export class FpsGameEngine {
               }
             }
           }
+        }
+      },
+      onMatchStart: () => {
+        if (this.gameState !== 'playing') {
+          this.startGame(true);
         }
       },
     });
@@ -868,6 +917,9 @@ export class FpsGameEngine {
     this.shadowsEnabled = !this.isSoftwareGl;
     this.renderer.shadowMap.enabled = this.shadowsEnabled;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = this.shadowsEnabled;
+    this.renderer.info.autoReset = false;
     this.container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
@@ -999,20 +1051,24 @@ export class FpsGameEngine {
   private buildWorld(): void {
     // 500m x 500m real-relief heightfield terrain + continuous 920m outer mountain perimeter ring
     const terrain = createTerrainMesh(this.textures, this.isSoftwareGl);
+    freezeStaticTree(terrain);
     this.scene.add(terrain);
     this.envMeshes.push(terrain);
 
     // Contoured asphalt highway network, cross-roads, warehouse concrete pad, lane markings & town sidewalks
     const roadNet = createHighwayNetwork(this.textures, this.isSoftwareGl);
+    freezeStaticTree(roadNet);
     this.scene.add(roadNet);
     this.envMeshes.push(roadNet);
 
-    // Instanced real-world scatter (260 boulders, 210 pines/cypress trees, 180 scrub bushes, utility poles)
+    // Instanced real-world scatter (roadside utility poles)
     const scatter = createEnvironmentInstances(this.textures, this.isSoftwareGl);
+    freezeStaticTree(scatter);
     this.scene.add(scatter);
 
     // Tall 36m steel lattice comms/radar landmark crowning the East Hilltop ridge for 500m orientation!
     const mast = createCommsMastLandmark(114, -24, this.isSoftwareGl);
+    freezeStaticTree(mast);
     this.scene.add(mast);
 
     // Operations-style hollow enterable buildings (exterior shells separated from culled interior groups!)
@@ -1022,6 +1078,7 @@ export class FpsGameEngine {
     this.walkableSurfaces = enterableData.surfaces;
     const enterableShells = buildEnterableBuildingShells(this.textures, this.isSoftwareGl);
     this.interiorGroups = enterableShells.interiorGroups;
+    freezeStaticTree(enterableShells.group);
     this.scene.add(enterableShells.group);
 
     // Bounded interior tactical overhead lights inside Floor 1 & Floor 2 of Central Operations HQ (culled when far outside!)
@@ -1097,15 +1154,18 @@ export class FpsGameEngine {
       }
     );
 
-    // Batched street atmosphere backdrop (curb AO, Obj B ring, Fresnel puddles, sun shafts, corona, rubble, cables, poles, ridge radar bases)
+    // Batched street atmosphere backdrop (curb AO, Obj B ring, Fresnel puddles, sun shafts, corona, cables, poles, ridge radar bases)
     const backdrop = buildWorldBackdrop(this.textures, SUN_DIR);
     this.backdropGroup = backdrop.group;
     this.puddleMat = backdrop.puddleMat;
     this.beamMat = backdrop.beamMat;
     this.beamGroup = backdrop.beamGroup;
+    freezeStaticTree(backdrop.group);
     this.scene.add(backdrop.group);
 
-    // Build all single-source ARENA_COLLIDERS as detailed terrain-grounded composite 3D geometry
+    // Build all single-source ARENA_COLLIDERS into one cross-prop batched static group
+    const staticArenaGroup = new THREE.Group();
+    staticArenaGroup.name = 'StaticArenaColliders';
     let bldgIdx = 0;
     for (const col of ARENA_COLLIDERS) {
       let group: THREE.Group;
@@ -1131,9 +1191,12 @@ export class FpsGameEngine {
       } else {
         group = createJerseyBarrier(col, this.textures, this.isSoftwareGl);
       }
-      this.scene.add(group);
-      this.envMeshes.push(group);
+      staticArenaGroup.add(group);
     }
+    batchStaticGroupMeshes(staticArenaGroup);
+    freezeStaticTree(staticArenaGroup);
+    this.scene.add(staticArenaGroup);
+    this.envMeshes.push(staticArenaGroup);
   }
 
   private buildParticles(): void {
@@ -1206,7 +1269,10 @@ export class FpsGameEngine {
       this.sunLight.castShadow = this.shadowsEnabled;
     }
     this.renderer.shadowMap.enabled = this.shadowsEnabled;
-    this.renderer.shadowMap.needsUpdate = true;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.lastShadowSnapX = Infinity;
+    this.shadowUpdateTimer = 1;
+    this.renderer.shadowMap.needsUpdate = this.shadowsEnabled;
     this.emitHud(true);
   }
 
@@ -1259,7 +1325,10 @@ export class FpsGameEngine {
           this.sunLight.shadow.map = null;
         }
       }
-      this.renderer.shadowMap.needsUpdate = true;
+      this.renderer.shadowMap.autoUpdate = false;
+      this.lastShadowSnapX = Infinity;
+      this.shadowUpdateTimer = 1;
+      this.renderer.shadowMap.needsUpdate = useShadows;
     }
 
     // 2. Secondary light caps (nearest fire lights + HQ interior/exterior point lights + muzzle bounce light)
@@ -1520,6 +1589,71 @@ export class FpsGameEngine {
     }
   }
 
+  private rebuildRedHitboxes(): void {
+    this.allHitboxes = [];
+    for (let i = 0; i < this.actors.length; i++) {
+      if (this.actors[i].team === 'red') {
+        this.allHitboxes.push(...this.actors[i].rig.hitboxes);
+      }
+    }
+  }
+
+  private clearDroppedWeapons(): void {
+    for (let i = 0; i < this.droppedWeapons.length; i++) {
+      this.scene.remove(this.droppedWeapons[i].mesh);
+    }
+    this.droppedWeapons.length = 0;
+  }
+
+  private spawnDroppedWeapon(actor: ActorEntity): void {
+    if (!this.loadedAssets || actor.team !== 'red' || !actor.rig.weaponPivot.visible) return;
+    actor.rig.weaponPivot.visible = false;
+
+    while (this.droppedWeapons.length >= 24) {
+      const oldest = this.droppedWeapons.shift();
+      if (oldest) this.scene.remove(oldest.mesh);
+    }
+
+    actor.rig.root.updateMatrixWorld(true);
+    actor.rig.weaponPivot.getWorldPosition(_v3);
+    const startX = Number.isFinite(_v3.x) ? _v3.x : actor.x;
+    const startZ = Number.isFinite(_v3.z) ? _v3.z : actor.z;
+    const startY = Number.isFinite(_v3.y) ? Math.max(actor.y + 0.72, _v3.y) : actor.y + 1.05;
+
+    const resolved = resolveCircleCollisions(startX, startZ, 0.28, this.activeColliders, actor.y);
+    const terrainY = getTerrainHeight(resolved.x, resolved.z);
+    const groundY = getWalkableFloorHeight(resolved.x, resolved.z, startY + 0.25, terrainY, this.walkableSurfaces) + 0.045;
+
+    const tossYaw = actor.yaw + (Math.random() > 0.5 ? 1 : -1) * (0.45 + Math.random() * 0.85);
+    const horizSpeed = 1.15 + Math.random() * 1.15;
+    const side = Math.random() > 0.5 ? 1 : -1;
+
+    const mesh = createDroppedWeaponMesh(this.loadedAssets, this.textures);
+    const rotY = actor.yaw + (Math.random() - 0.5) * 1.1;
+    mesh.position.set(resolved.x, Math.max(groundY, startY), resolved.z);
+    mesh.rotation.set(0.15, rotY, side * 0.35);
+    this.scene.add(mesh);
+
+    this.droppedWeapons.push({
+      mesh,
+      x: resolved.x,
+      y: Math.max(groundY, startY),
+      z: resolved.z,
+      vx: Math.sin(tossYaw) * horizSpeed,
+      vy: 1.35 + Math.random() * 0.75,
+      vz: Math.cos(tossYaw) * horizSpeed,
+      rotX: 0.15,
+      rotY,
+      rotZ: side * 0.35,
+      rx: (Math.random() - 0.5) * 5.2,
+      rz: side * (3.6 + Math.random() * 2.8),
+      groundY,
+      restRoll: side * Math.PI * 0.48,
+      grounded: false,
+      life: WEAPON_DROP_DESPAWN_SEC,
+    });
+  }
+
   private clearActors(): void {
     for (const a of this.actors) {
       this.scene.remove(a.rig.root);
@@ -1527,6 +1661,8 @@ export class FpsGameEngine {
     }
     this.actors = [];
     this.allHitboxes = [];
+    this.actorLastMoveSpeed.clear();
+    this.clearDroppedWeapons();
   }
 
   private spawnActor(
@@ -2060,12 +2196,16 @@ export class FpsGameEngine {
     this.mp?.pushLocalPlayerState();
   }
 
-  public async startPublicMatch(): Promise<void> {
+  public async startPublicMatch(targetPlayers: LobbySize = 2): Promise<void> {
     this.audio.unlock();
-    const role = await this.mp.joinPublicMatch();
-    if (role === 'host' || role === 'client') {
+    const role = await this.mp.joinPublicMatch(targetPlayers);
+    if ((role === 'host' || role === 'client') && !this.mp.getSnapshot().inLobby) {
       this.startGame(true);
     }
+  }
+
+  public setPublicLobbySize(size: LobbySize): void {
+    this.mp.setPublicLobbySize(size);
   }
 
   public async hostPrivateMatch(): Promise<string> {
@@ -2139,6 +2279,7 @@ export class FpsGameEngine {
     }));
     this.hp = 100;
     this.ap = 50;
+    this.timeSinceDamage = 0;
     this.targetScore = this.sectorStates.length;
     this.bluScore = countOwnedSectors(this.sectorStates, 'blu');
     this.redScore = countOwnedSectors(this.sectorStates, 'red');
@@ -2785,6 +2926,7 @@ export class FpsGameEngine {
       actor.rig.muzzleSprite.material.opacity = 0;
 
       if (actor.team === 'red') {
+        this.spawnDroppedWeapon(actor);
         const isLocalKill = isLocalKillerLabel(resolvedKiller);
         if (isLocalKill) {
           this.kills += 1;
@@ -2796,6 +2938,7 @@ export class FpsGameEngine {
         this.pushKillFeed(resolvedKiller, actor.name, weaponName, headshot, 'blu');
         this.checkWaveClear();
       } else {
+        actor.rig.weaponPivot.visible = false;
         this.pushKillFeed(actor.name, tHud.ally, 'RPK', false, 'red');
       }
       if (this.mp.isHost() && !suppressNetBroadcast) {
@@ -2983,6 +3126,9 @@ export class FpsGameEngine {
   private applyPlayerDamage(dmg: number, sourceX: number, sourceZ: number): void {
     if (this.gameState !== 'playing' || this.hp <= 0) return;
     const res = applyArmorDamage(this.hp, this.ap, dmg);
+    if (res.hp < this.hp || res.ap < this.ap) {
+      this.timeSinceDamage = 0;
+    }
     this.hp = res.hp;
     this.ap = res.ap;
     this.damageFlash = Math.min(1, this.damageFlash + 0.65);
@@ -3037,6 +3183,15 @@ export class FpsGameEngine {
         }
         this.updateRemotePlayers(dt);
         this.updateGrenades(dt);
+        if (this.hp > 0) {
+          const prevHpInt = Math.round(this.hp);
+          const regen = stepHealthRegen(this.hp, this.maxHp, this.timeSinceDamage, dt);
+          this.hp = regen.hp;
+          this.timeSinceDamage = regen.timeSinceDamage;
+          if (regen.healed && Math.round(this.hp) !== prevHpInt) {
+            this.emitHud(true);
+          }
+        }
       }
       this.updateEnvironmentFX(dt);
       this.updateTransients(dt);
@@ -3064,6 +3219,19 @@ export class FpsGameEngine {
       _up.z
     );
 
+    // Pace sun shadow updates on title camera (~16 Hz) when shadows are active
+    if (this.gameState === 'title' && !this.isSoftwareGl && this.shadowsEnabled) {
+      this.shadowUpdateTimer += dt;
+      if (this.shadowUpdateTimer >= 0.06) {
+        this.shadowUpdateTimer = 0;
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
+    // Lossless frustum culling for off-screen soldiers (toggles modelPivot only, keeps hitboxes active)
+    this.updateActorFrustumVisibility();
+
+    this.renderer.info.reset();
     if (this.composer && this.postProcessEnabled) {
       this.composer.render();
     } else {
@@ -3074,6 +3242,7 @@ export class FpsGameEngine {
       this.renderer.render(this.viewmodelScene, this.vmCamera);
       this.renderer.autoClear = true;
     }
+    this.lastDrawCalls = this.renderer.info.render.calls;
 
     // Update projected overhead nickname + distance tags directly via DOM (zero React churn)
     this.updateRemoteNameplates();
@@ -3164,7 +3333,9 @@ export class FpsGameEngine {
       if (!a.alive) continue;
       // Play live Mixamo tactical Idle animation with shouldered M4A1-X & 2-bone IK grip!
       a.rig.root.rotation.y = a.team === 'blu' ? Math.PI + Math.sin(this.worldTime * 0.65 + a.walkPhase) * 0.14 : Math.sin(this.worldTime * 0.65 + a.walkPhase) * 0.14;
-      a.rig.updateAnimation(dt, 0, true, false, 0, true);
+      if (a.inView !== false) {
+        a.rig.updateAnimation(dt, 0, true, false, 0, true);
+      }
       a.fireCooldown -= dt;
       if (a.fireCooldown <= 0) {
         a.fireCooldown = 1.6 + Math.random() * 2.4;
@@ -3590,19 +3761,67 @@ export class FpsGameEngine {
       this.vmHemiLight.position.copy(_v1);
     }
 
-    // Keep directional sun shadow frustum centered around player (texel-snapped) across full 500m map!
+    // Keep directional sun shadow frustum centered around player (texel-snapped) and paced at ~30 Hz
     if (!this.isSoftwareGl && this.sunLight && this.shadowsEnabled) {
       const snap = 1.0;
       const sx = Math.round(this.playerX / snap) * snap;
       const sz = Math.round(this.playerZ / snap) * snap;
-      this.sunLight.target.position.set(sx, this.playerY, sz);
-      this.sunLight.position.set(
-        sx + SUN_DIR.x * 85,
-        this.playerY + SUN_DIR.y * 85,
-        sz + SUN_DIR.z * 85
-      );
-      this.sunLight.target.updateMatrixWorld();
+      const moved = sx !== this.lastShadowSnapX || sz !== this.lastShadowSnapZ;
+      this.shadowUpdateTimer += dt;
+      if (moved) {
+        this.lastShadowSnapX = sx;
+        this.lastShadowSnapZ = sz;
+        this.sunLight.target.position.set(sx, this.playerY, sz);
+        this.sunLight.position.set(
+          sx + SUN_DIR.x * 85,
+          this.playerY + SUN_DIR.y * 85,
+          sz + SUN_DIR.z * 85
+        );
+        this.sunLight.target.updateMatrixWorld();
+      }
+      if (moved || this.shadowUpdateTimer >= 0.033) {
+        this.shadowUpdateTimer = 0;
+        this.renderer.shadowMap.needsUpdate = true;
+      }
     }
+  }
+
+  private updateActorFrustumVisibility(): void {
+    this.camera.updateMatrixWorld();
+    this._projScreenMat.multiplyMatrices(
+      this.camera.projectionMatrix,
+      this.camera.matrixWorldInverse
+    );
+    this._frustum.setFromProjectionMatrix(this._projScreenMat);
+    const camX = this.camera.position.x;
+    const camZ = this.camera.position.z;
+    const useShadowMargin = this.shadowsEnabled;
+
+    for (let i = 0; i < this.actors.length; i++) {
+      const a = this.actors[i];
+      const dx = a.x - camX;
+      const dz = a.z - camZ;
+      const radius = useShadowMargin && dx * dx + dz * dz < 48 * 48 ? 4.6 : 2.4;
+      this._actorSphere.center.set(a.x, a.y + 1.0, a.z);
+      this._actorSphere.radius = radius;
+      const visible = this._frustum.intersectsSphere(this._actorSphere);
+      a.inView = visible;
+      if (a.rig.modelPivot.visible !== visible) {
+        a.rig.modelPivot.visible = visible;
+      }
+    }
+    this.remotePlayers.forEach((rp) => {
+      const dx = rp.x - camX;
+      const dz = rp.z - camZ;
+      const radius = useShadowMargin && dx * dx + dz * dz < 48 * 48 ? 4.6 : 2.4;
+      this._actorSphere.center.set(rp.x, rp.y + 1.0, rp.z);
+      this._actorSphere.radius = radius;
+      const visible = this._frustum.intersectsSphere(this._actorSphere);
+      rp.inView = visible;
+      if (rp.rig.modelPivot.visible !== visible) {
+        rp.rig.modelPivot.visible = visible;
+      }
+    });
   }
 
   private updateActors(dt: number): void {
@@ -3642,7 +3861,9 @@ export class FpsGameEngine {
     const redSearching = this.cachedRedSearching;
     const bluSearching = this.cachedBluSearching;
 
-    for (const a of this.actors) {
+    let corpseRemoved = false;
+    for (let i = this.actors.length - 1; i >= 0; i--) {
+      const a = this.actors[i];
       if (a.muzzleTimer > 0) {
         a.muzzleTimer -= dt;
         if (a.muzzleTimer <= 0) a.rig.muzzleSprite.material.opacity = 0;
@@ -3660,6 +3881,14 @@ export class FpsGameEngine {
       if (!a.alive) {
         // Dramatic KO fall/topple animation instead of popping out instantly!
         a.koTimer += dt;
+        if (shouldDespawnDeadEnemy(a.team, a.alive, a.koTimer, ENEMY_CORPSE_DESPAWN_SEC)) {
+          this.scene.remove(a.rig.root);
+          a.rig.dispose();
+          this.actorLastMoveSpeed.delete(a.id);
+          this.actors.splice(i, 1);
+          corpseRemoved = true;
+          continue;
+        }
         a.isReloading = false;
         a.crouchFactor = 0;
         a.lean = 0;
@@ -3680,6 +3909,7 @@ export class FpsGameEngine {
           a.aiState = 'COMBAT_STRAFE';
           a.tactic = 'advance';
           a.coverSpot = null;
+          a.rig.weaponPivot.visible = true;
           a.rig.bodyPivot.rotation.set(0, 0, 0);
           a.rig.bodyPivot.position.set(0, 0, 0);
           a.rig.bodyPivot.scale.y = 1;
@@ -4257,18 +4487,20 @@ export class FpsGameEngine {
 
       this.actorLastMoveSpeed.set(a.id, moveSpeed);
       const npcDistToPlayer = Math.hypot(a.x - this.playerX, a.z - this.playerZ);
-      a.rig.updateAnimation(
-        dt,
-        moveSpeed,
-        aimingAtTarget,
-        a.crouching,
-        0,
-        true,
-        a.crouchFactor,
-        a.lean,
-        a.isReloading,
-        getNpcLodLevel(npcDistToPlayer)
-      );
+      if (a.inView !== false || npcDistToPlayer <= 18) {
+        a.rig.updateAnimation(
+          dt,
+          moveSpeed,
+          aimingAtTarget,
+          a.crouching,
+          0,
+          true,
+          a.crouchFactor,
+          a.lean,
+          a.isReloading,
+          getNpcLodLevel(npcDistToPlayer)
+        );
+      }
 
       // --- 5. INSTANT CONTINUOUS MAG-DUMP FIRE ON SIGHT & RELOAD-IN-COVER ---
       const canPeekShoot =
@@ -4381,6 +4613,9 @@ export class FpsGameEngine {
           }
         }
       }
+    }
+    if (corpseRemoved) {
+      this.rebuildRedHitboxes();
     }
   }
 
@@ -4515,10 +4750,19 @@ export class FpsGameEngine {
       b.ring.rotation.y = this.worldTime * 0.12;
     }
 
-    // Flickering warm fire lights (respecting tier caps)
+    // Re-evaluate nearest fire lights when player moves > 2.5m
+    const flDx = this.playerX - this.lastFireLightCheckX;
+    const flDz = this.playerZ - this.lastFireLightCheckZ;
+    if (flDx * flDx + flDz * flDz > 6.25) {
+      this.lastFireLightCheckX = this.playerX;
+      this.lastFireLightCheckZ = this.playerZ;
+      this.updateNearestFireLights(this.playerX, this.playerZ);
+    }
+
+    // Flickering warm fire lights (only for currently active/visible lights)
     for (let i = 0; i < this.fireLights.length; i++) {
-      if (i >= this.activeFireLightCap) continue;
       const fl = this.fireLights[i];
+      if (!fl.light.visible) continue;
       fl.phase += dt * 10.5;
       fl.light.intensity = fl.baseIntensity * (0.76 + Math.sin(fl.phase) * 0.16 + Math.sin(fl.phase * 2.4) * 0.12);
     }
@@ -4563,6 +4807,50 @@ export class FpsGameEngine {
       if (s.life <= 0) {
         s.active = false;
         s.mesh.visible = false;
+      }
+    }
+
+    // Dropped enemy rifles fall to the ground and despawn after 10 seconds
+    for (let i = this.droppedWeapons.length - 1; i >= 0; i--) {
+      const w = this.droppedWeapons[i];
+      w.life -= dt;
+      if (w.life <= 0) {
+        this.scene.remove(w.mesh);
+        this.droppedWeapons.splice(i, 1);
+        continue;
+      }
+      if (!w.grounded) {
+        w.vy -= 18 * dt;
+        const nextX = w.x + w.vx * dt;
+        const nextZ = w.z + w.vz * dt;
+        const resolved = resolveCircleCollisions(nextX, nextZ, 0.24, this.activeColliders, w.y);
+        if (Math.abs(resolved.x - nextX) > 0.01) w.vx *= -0.35;
+        if (Math.abs(resolved.z - nextZ) > 0.01) w.vz *= -0.35;
+        w.x = resolved.x;
+        w.z = resolved.z;
+        w.y += w.vy * dt;
+        const groundY =
+          getWalkableFloorHeight(w.x, w.z, w.y + 0.3, getTerrainHeight(w.x, w.z), this.walkableSurfaces) + 0.045;
+        w.groundY = groundY;
+        w.rotX += w.rx * dt;
+        w.rotZ += w.rz * dt;
+        if (w.y <= groundY) {
+          w.y = groundY;
+          if (w.vy < -1.8) {
+            w.vy = -w.vy * 0.22;
+            w.vx *= 0.45;
+            w.vz *= 0.45;
+          } else {
+            w.grounded = true;
+            w.vx = 0;
+            w.vy = 0;
+            w.vz = 0;
+            w.rotX = 0;
+            w.rotZ = w.restRoll;
+          }
+        }
+        w.mesh.position.set(w.x, w.y, w.z);
+        w.mesh.rotation.set(w.rotX, w.rotY, w.rotZ);
       }
     }
 
@@ -4735,7 +5023,7 @@ export class FpsGameEngine {
     });
     document.body.dataset.perfTier = this.perfGov.tier;
     document.body.dataset.activeRooms = String(this.activeRoomIds.size);
-    document.body.dataset.drawCalls = String(this.renderer?.info.render.calls ?? 0);
+    document.body.dataset.drawCalls = String(this.lastDrawCalls);
     document.body.dataset.playerZ = this.playerZ.toFixed(1);
   }
 
@@ -4749,8 +5037,11 @@ export class FpsGameEngine {
     let hitboxDirty = false;
 
     for (const n of npcs) {
-      seen.add(n.id);
       let actor = this.actors.find((a) => a.id === n.id);
+      if (!actor && n.state === 'dead') {
+        continue;
+      }
+      seen.add(n.id);
       if (!actor) {
         const rig = createRealSoldierRig(this.loadedAssets, n.id, n.team, n.archetype, this.textures, this.isSoftwareGl);
         rig.root.position.set(n.x, n.y, n.z);
@@ -4857,8 +5148,14 @@ export class FpsGameEngine {
         if (wasAlive && !actor.alive) {
           actor.koTimer = 0.001;
           actor.rig.muzzleSprite.material.opacity = 0;
+          if (actor.team === 'red') {
+            this.spawnDroppedWeapon(actor);
+          } else {
+            actor.rig.weaponPivot.visible = false;
+          }
         } else if (!wasAlive && actor.alive) {
           actor.koTimer = 0;
+          actor.rig.weaponPivot.visible = true;
           actor.rig.bodyPivot.rotation.set(0, 0, 0);
           actor.rig.bodyPivot.position.y = 0;
         }
@@ -4872,17 +5169,13 @@ export class FpsGameEngine {
       if (!seen.has(a.id)) {
         this.scene.remove(a.rig.root);
         a.rig.dispose();
+        this.actorLastMoveSpeed.delete(a.id);
         this.actors.splice(i, 1);
         removed = true;
       }
     }
     if (removed || hitboxDirty) {
-      this.allHitboxes = [];
-      for (const a of this.actors) {
-        if (a.team === 'red') {
-          this.allHitboxes.push(...a.rig.hitboxes);
-        }
-      }
+      this.rebuildRedHitboxes();
     }
   }
 
@@ -4951,18 +5244,20 @@ export class FpsGameEngine {
       a.lean = targetLean;
       a.crouching = a.crouchFactor > 0.35;
       const netNpcDist = Math.hypot(a.x - this.playerX, a.z - this.playerZ);
-      a.rig.updateAnimation(
-        dt,
-        speed,
-        attacking,
-        a.crouching,
-        0,
-        true,
-        a.crouchFactor,
-        a.lean,
-        a.isReloading,
-        getNpcLodLevel(netNpcDist)
-      );
+      if (a.inView !== false || netNpcDist <= 18) {
+        a.rig.updateAnimation(
+          dt,
+          speed,
+          attacking,
+          a.crouching,
+          0,
+          true,
+          a.crouchFactor,
+          a.lean,
+          a.isReloading,
+          getNpcLodLevel(netNpcDist)
+        );
+      }
     }
   }
 
@@ -5240,7 +5535,9 @@ export class FpsGameEngine {
       }
       const speed = Math.min(8, Math.hypot(dx, dz) * 14);
       const rpDist = Math.hypot(rp.x - this.playerX, rp.z - this.playerZ);
-      rp.rig.updateAnimation(dt, speed, rp.firing, rp.crouching, 0, true, undefined, 0, false, getNpcLodLevel(rpDist));
+      if (rp.inView !== false || rpDist <= 18) {
+        rp.rig.updateAnimation(dt, speed, rp.firing, rp.crouching, 0, true, undefined, 0, false, getNpcLodLevel(rpDist));
+      }
     });
   }
 

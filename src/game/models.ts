@@ -10,6 +10,178 @@ function makeMat(props: THREE.MeshStandardMaterialParameters): THREE.MeshStandar
   return new THREE.MeshStandardMaterial(props);
 }
 
+interface SharedModelMaterials {
+  darkSteel: THREE.MeshStandardMaterial;
+  shutter: THREE.MeshStandardMaterial;
+  hazard: THREE.MeshStandardMaterial;
+  glassSlit: THREE.MeshStandardMaterial;
+  beacon: THREE.MeshBasicMaterial;
+  floodHead: THREE.MeshBasicMaterial;
+  bunkerConcreteV1: THREE.MeshStandardMaterial;
+  bunkerConcreteOther: THREE.MeshStandardMaterial;
+  oliveArmorV0: THREE.MeshStandardMaterial;
+  oliveArmorOther: THREE.MeshStandardMaterial;
+  carBody: THREE.MeshStandardMaterial;
+  carChar: THREE.MeshStandardMaterial;
+  carTire: THREE.MeshStandardMaterial;
+  carRim: THREE.MeshStandardMaterial;
+  carShadow: THREE.MeshBasicMaterial;
+  sandbag: THREE.MeshStandardMaterial;
+  sandbagShadow: THREE.MeshBasicMaterial;
+  barrier: THREE.MeshStandardMaterial;
+  crateWood: THREE.MeshStandardMaterial;
+  crateStrap: THREE.MeshStandardMaterial;
+  stencils: Map<string, THREE.MeshStandardMaterial>;
+}
+
+const _sharedModelMats = new WeakMap<GameTextureSet, SharedModelMaterials>();
+
+function getSharedModelMaterials(textures: GameTextureSet): SharedModelMaterials {
+  const existing = _sharedModelMats.get(textures);
+  if (existing) return existing;
+  const steelTex = getCorrugatedSteelTextures();
+  const hazardTex = getHazardStripeTexture();
+  const mats: SharedModelMaterials = {
+    bunkerConcreteV1: makeMat({
+      color: 0x626661,
+      map: textures.concreteDarkMap,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.22,
+      roughnessMap: textures.concreteRough,
+      roughness: 1.0,
+      metalness: 0.05,
+      envMapIntensity: 0.28,
+    }),
+    bunkerConcreteOther: makeMat({
+      color: 0x76746b,
+      map: textures.concreteDarkMap,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.22,
+      roughnessMap: textures.concreteRough,
+      roughness: 1.0,
+      metalness: 0.05,
+      envMapIntensity: 0.28,
+    }),
+    oliveArmorV0: makeMat({
+      color: 0x5c6650,
+      map: steelTex.map,
+      bumpMap: steelTex.bump,
+      bumpScale: 0.14,
+      roughness: 0.66,
+      metalness: 0.42,
+      envMapIntensity: 0.36,
+    }),
+    oliveArmorOther: makeMat({
+      color: 0x4c5458,
+      map: steelTex.map,
+      bumpMap: steelTex.bump,
+      bumpScale: 0.14,
+      roughness: 0.66,
+      metalness: 0.42,
+      envMapIntensity: 0.36,
+    }),
+    darkSteel: makeMat({
+      color: 0x262a2d,
+      roughness: 0.52,
+      metalness: 0.72,
+      envMapIntensity: 0.44,
+    }),
+    shutter: makeMat({
+      color: 0x353b3e,
+      map: steelTex.map,
+      bumpMap: steelTex.bump,
+      bumpScale: 0.18,
+      roughness: 0.58,
+      metalness: 0.62,
+    }),
+    hazard: makeMat({
+      color: 0xffffff,
+      map: hazardTex,
+      roughness: 0.72,
+      metalness: 0.18,
+    }),
+    glassSlit: makeMat({
+      color: 0x0e1417,
+      roughness: 0.25,
+      metalness: 0.85,
+    }),
+    beacon: new THREE.MeshBasicMaterial({ color: 0xff3b24 }),
+    floodHead: new THREE.MeshBasicMaterial({ color: 0xffe4aa }),
+    carBody: makeMat({
+      color: 0xffffff,
+      map: textures.rustCarMap,
+      bumpMap: textures.rustCarBump,
+      bumpScale: 0.095,
+      roughnessMap: textures.rustCarRough,
+      roughness: 0.92,
+      metalness: 0.54,
+    }),
+    carChar: makeMat({
+      color: 0x1e1b18,
+      roughness: 0.94,
+      metalness: 0.18,
+    }),
+    carTire: makeMat({
+      color: 0x1a1a1c,
+      roughness: 0.92,
+      metalness: 0.04,
+    }),
+    carRim: makeMat({
+      color: 0x45403b,
+      roughness: 0.58,
+      metalness: 0.72,
+    }),
+    carShadow: new THREE.MeshBasicMaterial({
+      map: textures.contactShadowMap,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    }),
+    sandbag: makeMat({
+      color: 0xffffff,
+      map: textures.sandbagMap,
+      bumpMap: textures.sandbagBump,
+      bumpScale: 0.16,
+      roughnessMap: textures.sandbagRough,
+      roughness: 1.0,
+      metalness: 0.02,
+      envMapIntensity: 0.32,
+    }),
+    sandbagShadow: new THREE.MeshBasicMaterial({
+      map: textures.contactShadowMap,
+      transparent: true,
+      opacity: 0.65,
+      depthWrite: false,
+    }),
+    barrier: makeMat({
+      color: 0xffffff,
+      map: textures.concreteMap,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.09,
+      roughnessMap: textures.concreteRough,
+      roughness: 1.0,
+      metalness: 0.05,
+    }),
+    crateWood: makeMat({
+      color: 0xffffff,
+      map: textures.woodMap,
+      bumpMap: textures.woodBump,
+      bumpScale: 0.15,
+      roughnessMap: textures.woodRough,
+      roughness: 1.0,
+      metalness: 0.04,
+    }),
+    crateStrap: makeMat({
+      color: 0x2c3035,
+      roughness: 0.5,
+      metalness: 0.72,
+    }),
+    stencils: new Map(),
+  };
+  _sharedModelMats.set(textures, mats);
+  return mats;
+}
+
 // Shared cached procedural PBR textures for colossal military structures
 let _corrugatedSteelMap: THREE.CanvasTexture | null = null;
 let _corrugatedSteelBump: THREE.CanvasTexture | null = null;
@@ -210,60 +382,14 @@ export function createRuinedBuilding(
   const frontX = facingSign * (W * 0.5);
   const variant = seed % 3;
 
-  const steelTex = getCorrugatedSteelTextures();
-  const hazardTex = getHazardStripeTexture();
-
-  const bunkerConcreteMat = makeMat({
-    color: variant === 1 ? 0x626661 : 0x76746b,
-    map: textures.concreteDarkMap,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.22,
-    roughnessMap: textures.concreteRough,
-    roughness: 1.0,
-    metalness: 0.05,
-    envMapIntensity: 0.28,
-  });
-
-  const oliveArmorMat = makeMat({
-    color: variant === 0 ? 0x5c6650 : 0x4c5458,
-    map: steelTex.map,
-    bumpMap: steelTex.bump,
-    bumpScale: 0.14,
-    roughness: 0.66,
-    metalness: 0.42,
-    envMapIntensity: 0.36,
-  });
-
-  const darkSteelMat = makeMat({
-    color: 0x262a2d,
-    roughness: 0.52,
-    metalness: 0.72,
-    envMapIntensity: 0.44,
-  });
-
-  const shutterMat = makeMat({
-    color: 0x353b3e,
-    map: steelTex.map,
-    bumpMap: steelTex.bump,
-    bumpScale: 0.18,
-    roughness: 0.58,
-    metalness: 0.62,
-  });
-
-  const hazardMat = makeMat({
-    color: 0xffffff,
-    map: hazardTex,
-    roughness: 0.72,
-    metalness: 0.18,
-  });
-
-  const glassSlitMat = makeMat({
-    color: 0x0e1417,
-    roughness: 0.25,
-    metalness: 0.85,
-  });
-
-  const beaconMat = new THREE.MeshBasicMaterial({ color: 0xff3b24 });
+  const sharedMats = getSharedModelMaterials(textures);
+  const bunkerConcreteMat = variant === 1 ? sharedMats.bunkerConcreteV1 : sharedMats.bunkerConcreteOther;
+  const oliveArmorMat = variant === 0 ? sharedMats.oliveArmorV0 : sharedMats.oliveArmorOther;
+  const darkSteelMat = sharedMats.darkSteel;
+  const shutterMat = sharedMats.shutter;
+  const hazardMat = sharedMats.hazard;
+  const glassSlitMat = sharedMats.glassSlit;
+  const beaconMat = sharedMats.beacon;
 
   // Heavy underground concrete foundation plinth so zero floating on valley slopes
   const foundGeo = new THREE.BoxGeometry(W + 0.45, 5.4, D + 0.45);
@@ -337,16 +463,18 @@ export function createRuinedBuilding(
     ['GARRISON 0' + ((seed % 5) + 2), 'RESERVE STAGING'],
   ];
   const [title, sub] = labels[variant];
-  const signTex = getMilitaryStencilTexture(
-    title,
-    sub,
-    variant === 0 ? '#e6a82e' : variant === 1 ? '#57b8ff' : '#d65f3e'
-  );
-  const signMat = makeMat({
-    map: signTex,
-    roughness: 0.58,
-    metalness: 0.35,
-  });
+  const accent = variant === 0 ? '#e6a82e' : variant === 1 ? '#57b8ff' : '#d65f3e';
+  const signKey = `${title}|${sub}|${accent}`;
+  let signMat = sharedMats.stencils.get(signKey);
+  if (!signMat) {
+    const signTex = getMilitaryStencilTexture(title, sub, accent);
+    signMat = makeMat({
+      map: signTex,
+      roughness: 0.58,
+      metalness: 0.35,
+    });
+    sharedMats.stencils.set(signKey, signMat);
+  }
 
   if (variant === 0) {
     // Giant Armored Hangar Roll-Up Blast Door + Steel Canopy + Hazard Stripe Frame
@@ -471,7 +599,7 @@ export function createRuinedBuilding(
     const arm = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.16, 0.16), darkSteelMat);
     arm.position.set(frontX + facingSign * 1.1, H - 0.6, 0);
     g.add(arm);
-    const floodHead = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.28, 1.35), new THREE.MeshBasicMaterial({ color: 0xffe4aa }));
+    const floodHead = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.28, 1.35), sharedMats.floodHead);
     floodHead.position.set(frontX + facingSign * 2.05, H - 0.72, 0);
     g.add(floodHead);
   }
@@ -516,30 +644,11 @@ export function createWreckedCar(
   g.position.set(collider.x, getTerrainHeight(collider.x, collider.z), collider.z);
   g.rotation.y = collider.rotY ?? 0;
 
-  const bodyMat = makeMat({
-    color: 0xffffff,
-    map: textures.rustCarMap,
-    bumpMap: textures.rustCarBump,
-    bumpScale: 0.095,
-    roughnessMap: textures.rustCarRough,
-    roughness: 0.92,
-    metalness: 0.54,
-  });
-  const charMat = makeMat({
-    color: 0x1e1b18,
-    roughness: 0.94,
-    metalness: 0.18,
-  });
-  const tireMat = makeMat({
-    color: 0x1a1a1c,
-    roughness: 0.92,
-    metalness: 0.04,
-  });
-  const rimMat = makeMat({
-    color: 0x45403b,
-    roughness: 0.58,
-    metalness: 0.72,
-  });
+  const sharedMats = getSharedModelMaterials(textures);
+  const bodyMat = sharedMats.carBody;
+  const charMat = sharedMats.carChar;
+  const tireMat = sharedMats.carTire;
+  const rimMat = sharedMats.carRim;
 
   // Lower chassis body
   const chassisGeo = new THREE.BoxGeometry(1.88, 0.62, 4.15);
@@ -623,12 +732,7 @@ export function createWreckedCar(
   // Soft contact shadow directly underneath
   const shadowPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(3.4, 5.4),
-    new THREE.MeshBasicMaterial({
-      map: textures.contactShadowMap,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    })
+    sharedMats.carShadow
   );
   shadowPlane.rotation.x = -Math.PI * 0.5;
   shadowPlane.position.y = 0.025;
@@ -649,16 +753,8 @@ export function createSandbagWall(
   const g = new THREE.Group();
   g.position.set(collider.x, getTerrainHeight(collider.x, collider.z), collider.z);
 
-  const bagMat = makeMat({
-    color: 0xffffff,
-    map: textures.sandbagMap,
-    bumpMap: textures.sandbagBump,
-    bumpScale: 0.16,
-    roughnessMap: textures.sandbagRough,
-    roughness: 1.0,
-    metalness: 0.02,
-    envMapIntensity: 0.32,
-  });
+  const sharedMats = getSharedModelMaterials(textures);
+  const bagMat = sharedMats.sandbag;
 
   // Base geometry: squished pillow capsule
   const bagGeo = new THREE.CapsuleGeometry(0.145, 0.44, 4, 8);
@@ -700,12 +796,7 @@ export function createSandbagWall(
   // Ground contact shadow
   const sh = new THREE.Mesh(
     new THREE.PlaneGeometry(collider.w + 1.2, collider.d + 1.2),
-    new THREE.MeshBasicMaterial({
-      map: textures.contactShadowMap,
-      transparent: true,
-      opacity: 0.65,
-      depthWrite: false,
-    })
+    sharedMats.sandbagShadow
   );
   sh.rotation.x = -Math.PI * 0.5;
   sh.position.y = 0.02;
@@ -739,15 +830,7 @@ export function createJerseyBarrier(
   const geo = new THREE.ExtrudeGeometry(shape, { depth: len, bevelEnabled: true, bevelSize: 0.03, bevelThickness: 0.03, bevelSegments: 2 });
   geo.center();
 
-  const mat = makeMat({
-    color: 0xffffff,
-    map: textures.concreteMap,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.09,
-    roughnessMap: textures.concreteRough,
-    roughness: 1.0,
-    metalness: 0.05,
-  });
+  const mat = getSharedModelMaterials(textures).barrier;
 
   const mesh = new THREE.Mesh(geo, mat);
   mesh.position.y = collider.h * 0.5;
@@ -771,20 +854,9 @@ export function createCrateStack(
   const g = new THREE.Group();
   g.position.set(collider.x, getTerrainHeight(collider.x, collider.z), collider.z);
 
-  const woodMat = makeMat({
-    color: 0xffffff,
-    map: textures.woodMap,
-    bumpMap: textures.woodBump,
-    bumpScale: 0.15,
-    roughnessMap: textures.woodRough,
-    roughness: 1.0,
-    metalness: 0.04,
-  });
-  const strapMat = makeMat({
-    color: 0x2c3035,
-    roughness: 0.5,
-    metalness: 0.72,
-  });
+  const sharedMats = getSharedModelMaterials(textures);
+  const woodMat = sharedMats.crateWood;
+  const strapMat = sharedMats.crateStrap;
 
   const mainCrate = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.92, 1.35), woodMat);
   mainCrate.position.set(-0.22, 0.46, 0.15);

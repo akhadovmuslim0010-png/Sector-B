@@ -95,7 +95,7 @@ export const PERF_TIER_CONFIGS: Record<PerfTier, PerfTierConfig> = {
     vmMuzzleLightIntensity: 3.4,
     worldMuzzleLightIntensity: 2.4,
     worldMuzzleLightDistance: 6.5,
-    postProcessEnabled: true,
+    postProcessEnabled: false,
     bloomEnabled: false,
     maxShells: 10,
     maxDustParticles: 24,

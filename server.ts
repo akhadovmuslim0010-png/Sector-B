@@ -116,6 +116,7 @@ async function startServer(): Promise<void> {
           clientId,
           mode,
           roomCode: typeof msg.roomCode === 'string' ? msg.roomCode : undefined,
+          targetPlayers: typeof msg.targetPlayers === 'number' ? msg.targetPlayers : Number(msg.targetPlayers),
           reconnectKey: typeof msg.reconnectKey === 'string' ? msg.reconnectKey : undefined,
           playerState: msg.state,
           send: (packet) => sendJson(ws, packet),

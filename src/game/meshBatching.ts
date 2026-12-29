@@ -23,7 +23,8 @@ function isDescendantOfAny(obj: THREE.Object3D, roots?: Set<THREE.Object3D>): bo
 function prepareGeometryForBatch(
   srcGeo: THREE.BufferGeometry,
   relMatrix: THREE.Matrix4,
-  includeUv: boolean
+  includeUv: boolean,
+  includeColor: boolean
 ): THREE.BufferGeometry | null {
   const posAttr = srcGeo.getAttribute('position');
   if (!posAttr || posAttr.count === 0) return null;
@@ -45,11 +46,35 @@ function prepareGeometryForBatch(
     geo.deleteAttribute('uv');
   }
 
-  // Strip mismatched extra attributes (tangent, uv1, color, etc.) so mergeGeometries never fails
+  if (includeColor) {
+    const colAttr = geo.getAttribute('color');
+    if (!colAttr || colAttr.count !== vertCount || colAttr.itemSize < 3) {
+      const ones = new Float32Array(vertCount * 3);
+      ones.fill(1);
+      geo.setAttribute('color', new THREE.BufferAttribute(ones, 3));
+    } else if (colAttr.itemSize === 4) {
+      const rgb = new Float32Array(vertCount * 3);
+      for (let i = 0; i < vertCount; i++) {
+        rgb[i * 3] = colAttr.getX(i);
+        rgb[i * 3 + 1] = colAttr.getY(i);
+        rgb[i * 3 + 2] = colAttr.getZ(i);
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
+    }
+  } else if (geo.getAttribute('color')) {
+    geo.deleteAttribute('color');
+  }
+
+  // Strip mismatched extra attributes (tangent, uv1, etc.) so mergeGeometries never fails
   const attrNames = Object.keys(geo.attributes);
   for (let i = 0; i < attrNames.length; i++) {
     const name = attrNames[i];
-    if (name !== 'position' && name !== 'normal' && !(includeUv && name === 'uv')) {
+    if (
+      name !== 'position' &&
+      name !== 'normal' &&
+      !(includeUv && name === 'uv') &&
+      !(includeColor && name === 'color')
+    ) {
       geo.deleteAttribute(name);
     }
   }
@@ -74,6 +99,7 @@ export function batchStaticGroupMeshes(root: THREE.Group, options?: StaticBatchO
     meshes: THREE.Mesh[];
     matrices: THREE.Matrix4[];
     anyUv: boolean;
+    anyColor: boolean;
   }
 
   const buckets = new Map<string, Bucket>();
@@ -100,6 +126,7 @@ export function batchStaticGroupMeshes(root: THREE.Group, options?: StaticBatchO
         meshes: [],
         matrices: [],
         anyUv: false,
+        anyColor: false,
       };
       buckets.set(key, bucket);
     }
@@ -107,6 +134,9 @@ export function batchStaticGroupMeshes(root: THREE.Group, options?: StaticBatchO
     bucket.matrices.push(relMatrix.clone());
     if (mesh.geometry.getAttribute('uv')) {
       bucket.anyUv = true;
+    }
+    if (mesh.geometry.getAttribute('color') && (mesh.material as THREE.MeshStandardMaterial).vertexColors) {
+      bucket.anyColor = true;
     }
   });
 
@@ -116,7 +146,7 @@ export function batchStaticGroupMeshes(root: THREE.Group, options?: StaticBatchO
 
     const prepared: THREE.BufferGeometry[] = [];
     for (let i = 0; i < bucket.meshes.length; i++) {
-      const g = prepareGeometryForBatch(bucket.meshes[i].geometry, bucket.matrices[i], bucket.anyUv);
+      const g = prepareGeometryForBatch(bucket.meshes[i].geometry, bucket.matrices[i], bucket.anyUv, bucket.anyColor);
       if (g) prepared.push(g);
     }
 
@@ -146,4 +176,15 @@ export function batchStaticGroupMeshes(root: THREE.Group, options?: StaticBatchO
   }
 
   return mergedDrawCallsSaved;
+}
+
+/**
+ * Freeze transform matrix auto-updates on immovable static subtrees after baking
+ * their world matrices once, eliminating thousands of redundant matrix multiplies per frame.
+ */
+export function freezeStaticTree(root: THREE.Object3D): void {
+  root.updateMatrixWorld(true);
+  root.traverse((obj) => {
+    obj.matrixAutoUpdate = false;
+  });
 }

@@ -11,7 +11,7 @@ import {
   type LanguageCode,
 } from './game/i18n';
 import { loadSavedLoadouts, type AllLoadouts } from './game/loadout';
-import { loadSavedNickname, saveNickname, validateNickname } from './game/multiplayer';
+import { loadSavedNickname, saveNickname, validateNickname, type LobbySize } from './game/multiplayer';
 import type { PerfMode } from './game/perfGovernor';
 import type { HudSnapshot, RunStats, WeaponId } from './game/types';
 
@@ -31,6 +31,7 @@ export default function App() {
   const [loadouts, setLoadouts] = useState<AllLoadouts>(() => loadSavedLoadouts());
   const [lang, setLang] = useState<LanguageCode>(() => loadSavedLanguage());
   const [nickname, setNickname] = useState<string>(() => loadSavedNickname());
+  const [lobbySize, setLobbySize] = useState<LobbySize>(2);
 
   useEffect(() => {
     syncDocumentLanguage(lang);
@@ -131,8 +132,13 @@ export default function App() {
     if (!check.ok) return;
     saveNickname(check.value);
     engineRef.current?.setPlayerCallsign(check.value);
-    void engineRef.current?.startPublicMatch();
-  }, [nickname]);
+    void engineRef.current?.startPublicMatch(lobbySize);
+  }, [nickname, lobbySize]);
+
+  const handleSetLobbySize = useCallback((size: LobbySize) => {
+    setLobbySize(size);
+    engineRef.current?.setPublicLobbySize(size);
+  }, []);
 
   const handleHostPrivate = useCallback(() => {
     const check = validateNickname(nickname);
@@ -265,6 +271,7 @@ export default function App() {
           onChangeNickname={handleChangeNickname}
           onStart={handleStart}
           onJoinPublic={handleJoinPublic}
+          onSetLobbySize={handleSetLobbySize}
           onHostPrivate={handleHostPrivate}
           onJoinPrivate={handleJoinPrivate}
           onResume={handleResume}

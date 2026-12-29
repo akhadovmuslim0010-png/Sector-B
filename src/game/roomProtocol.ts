@@ -1,6 +1,6 @@
 /**
- * Pure, transport-agnostic authoritative room protocol and failover engine.
- * Shared by the Node WebSocket relay server (`server.ts`) and unit tests.
+ * Pure, transport-agnostic authoritative room protocol, public lobby matchmaking (2/3/4 players),
+ * and failover engine. Shared by the Node WebSocket relay server (`server.ts`) and unit tests.
  */
 
 export const WS_GLOBAL_ROOM_ID = 'PUBLIC';
@@ -13,6 +13,9 @@ export const WS_MAX_NICKNAME_LEN = 18;
 export const WS_MIN_NICKNAME_LEN = 2;
 export const WS_MAX_MESSAGE_BYTES = 65536;
 export const WS_STALE_TIMEOUT_MS = 25000;
+
+export type LobbySize = 2 | 3 | 4;
+export const VALID_LOBBY_SIZES: readonly LobbySize[] = [2, 3, 4];
 
 export type RoomRole = 'host' | 'client';
 export type RoomWeaponId = 'm4a1x' | 'm870' | 'g18';
@@ -72,6 +75,18 @@ export interface RoomWorldSnapshot {
   objectiveTimer: number;
 }
 
+export interface LobbyPlayerSummary {
+  id: string;
+  name: string;
+  isHost: boolean;
+}
+
+export interface LobbyCounts {
+  2: number;
+  3: number;
+  4: number;
+}
+
 export interface RoomSendFn {
   (packet: Record<string, unknown>): void;
 }
@@ -91,6 +106,8 @@ interface RoomState {
   key: string;
   displayCode: string;
   isPublic: boolean;
+  started: boolean;
+  targetPlayers: LobbySize;
   leaderId: string;
   clients: Map<string, RoomClientRecord>;
   joinOrder: string[];
@@ -129,6 +146,12 @@ function sanitizeSafeString(raw: unknown, maxLen: number): string {
     .replace(/[\u0000-\u001F\u007F]/g, '')
     .trim()
     .slice(0, maxLen);
+}
+
+export function normalizeLobbySize(raw: unknown, fallback: LobbySize = 2): LobbySize {
+  const n = Number(raw);
+  if (n === 2 || n === 3 || n === 4) return n;
+  return fallback;
 }
 
 export function sanitizeRoomNickname(raw: unknown): string {
@@ -258,6 +281,7 @@ export class MultiplayerRoomManager {
   private rooms = new Map<string, RoomState>();
   private clientToRoom = new Map<string, string>();
   private nextSeq = 1;
+  private nextPublicBucket = 1;
 
   public getStats(): { rooms: number; players: number } {
     return {
@@ -266,13 +290,21 @@ export class MultiplayerRoomManager {
     };
   }
 
-  public getRoomInfo(roomKey: string): { leaderId: string; playerIds: string[]; displayCode: string } | null {
+  public getRoomInfo(roomKey: string): {
+    leaderId: string;
+    playerIds: string[];
+    displayCode: string;
+    started: boolean;
+    targetPlayers: LobbySize;
+  } | null {
     const room = this.rooms.get(roomKey);
     if (!room) return null;
     return {
       leaderId: room.leaderId,
       playerIds: Array.from(room.clients.keys()),
       displayCode: room.displayCode,
+      started: room.started,
+      targetPlayers: room.targetPlayers,
     };
   }
 
@@ -280,14 +312,31 @@ export class MultiplayerRoomManager {
     return this.clientToRoom.get(clientId);
   }
 
-  private getOrCreateRoom(key: string, displayCode: string, isPublic: boolean, nowMs: number): RoomState | null {
-    const existing = this.rooms.get(key);
-    if (existing) return existing;
+  public getLobbyCounts(): LobbyCounts {
+    const counts: LobbyCounts = { 2: 0, 3: 0, 4: 0 };
+    this.rooms.forEach((room) => {
+      if (room.isPublic && !room.started) {
+        counts[room.targetPlayers] += room.clients.size;
+      }
+    });
+    return counts;
+  }
+
+  private createRoom(
+    key: string,
+    displayCode: string,
+    isPublic: boolean,
+    targetPlayers: LobbySize,
+    started: boolean,
+    nowMs: number
+  ): RoomState | null {
     if (this.rooms.size >= WS_MAX_ROOMS) return null;
     const room: RoomState = {
       key,
       displayCode,
       isPublic,
+      started,
+      targetPlayers,
       leaderId: '',
       clients: new Map<string, RoomClientRecord>(),
       joinOrder: [],
@@ -297,6 +346,40 @@ export class MultiplayerRoomManager {
     };
     this.rooms.set(key, room);
     return room;
+  }
+
+  private findOrCreateWaitingPublicRoom(targetPlayers: LobbySize, nowMs: number): RoomState | null {
+    let best: RoomState | null = null;
+    this.rooms.forEach((room) => {
+      if (
+        room.isPublic &&
+        !room.started &&
+        room.targetPlayers === targetPlayers &&
+        room.clients.size < targetPlayers
+      ) {
+        if (!best || room.clients.size > best.clients.size) {
+          best = room;
+        }
+      }
+    });
+    if (best) return best;
+    const key = `public:${targetPlayers}:${this.nextPublicBucket++}`;
+    return this.createRoom(key, WS_GLOBAL_ROOM_ID, true, targetPlayers, false, nowMs);
+  }
+
+  private findRoomByReconnectKey(reconnectKey: string, isPublicOnly: boolean): RoomState | null {
+    if (!reconnectKey) return null;
+    let found: RoomState | null = null;
+    this.rooms.forEach((room) => {
+      if (found) return;
+      if (isPublicOnly && !room.isPublic) return;
+      room.clients.forEach((client) => {
+        if (client.reconnectKey === reconnectKey) {
+          found = room;
+        }
+      });
+    });
+    return found;
   }
 
   private createUniquePrivateCode(): string {
@@ -318,6 +401,21 @@ export class MultiplayerRoomManager {
     return out;
   }
 
+  private collectLobbyPlayers(room: RoomState): LobbyPlayerSummary[] {
+    const out: LobbyPlayerSummary[] = [];
+    for (const id of room.joinOrder) {
+      const rec = room.clients.get(id);
+      if (rec) {
+        out.push({
+          id: rec.id,
+          name: rec.state.name,
+          isHost: rec.id === room.leaderId,
+        });
+      }
+    }
+    return out;
+  }
+
   private broadcastRoom(room: RoomState, packet: Record<string, unknown>, excludeClientId?: string): void {
     room.clients.forEach((client, id) => {
       if (excludeClientId && id === excludeClientId) return;
@@ -329,6 +427,33 @@ export class MultiplayerRoomManager {
     room.dirtyPlayers = false;
     const players = this.collectRoster(room);
     this.broadcastRoom(room, { type: 'players_sync', players });
+  }
+
+  private broadcastLobbyUpdate(room: RoomState): void {
+    if (!room.isPublic || room.started) return;
+    const counts = this.getLobbyCounts();
+    const lobbyPlayers = this.collectLobbyPlayers(room);
+    this.broadcastRoom(room, {
+      type: 'lobby_update',
+      targetPlayers: room.targetPlayers,
+      leaderId: room.leaderId,
+      players: lobbyPlayers,
+      counts,
+    });
+  }
+
+  private broadcastAllWaitingLobbyCounts(): void {
+    const counts = this.getLobbyCounts();
+    this.rooms.forEach((room) => {
+      if (!room.isPublic || room.started) return;
+      this.broadcastRoom(room, {
+        type: 'lobby_update',
+        targetPlayers: room.targetPlayers,
+        leaderId: room.leaderId,
+        players: this.collectLobbyPlayers(room),
+        counts,
+      });
+    });
   }
 
   private emitRoleUpdate(room: RoomState): void {
@@ -353,6 +478,9 @@ export class MultiplayerRoomManager {
 
     if (room.clients.size === 0) {
       this.rooms.delete(room.key);
+      if (notifyPeers && room.isPublic && !room.started) {
+        this.broadcastAllWaitingLobbyCounts();
+      }
       return;
     }
 
@@ -367,84 +495,57 @@ export class MultiplayerRoomManager {
       if (wasLeader && room.leaderId) {
         this.emitRoleUpdate(room);
       }
+      if (room.isPublic && !room.started) {
+        this.broadcastAllWaitingLobbyCounts();
+      }
     }
   }
 
-  /**
-   * Handle a client join request (public lobby, create private room, or join private room).
-   */
-  public joinRoom(opts: {
-    clientId: string;
-    mode: 'public' | 'private_host' | 'private_join';
-    roomCode?: string;
-    reconnectKey?: string;
-    playerState?: unknown;
-    send: RoomSendFn;
-    close?: () => void;
-    nowMs?: number;
-  }): { ok: true; role: RoomRole; roomCode: string; roomKey: string } | { ok: false; errorKey: string } {
-    const nowMs = opts.nowMs ?? Date.now();
+  private maybeStartPublicRoom(room: RoomState): boolean {
+    if (!room.isPublic || room.started) return false;
+    if (room.clients.size < room.targetPlayers) return false;
 
-    // Ensure client isn't lingering in another room
-    if (this.clientToRoom.has(opts.clientId)) {
-      this.leaveRoom(opts.clientId);
+    room.started = true;
+    const players = this.collectRoster(room);
+    this.broadcastRoom(room, {
+      type: 'match_start',
+      roomCode: room.displayCode,
+      targetPlayers: room.targetPlayers,
+      leaderId: room.leaderId,
+      players,
+    });
+    this.broadcastAllWaitingLobbyCounts();
+    return true;
+  }
+
+  private addClientToRoom(
+    room: RoomState,
+    opts: {
+      clientId: string;
+      reconnectKey: string;
+      playerState?: unknown;
+      send: RoomSendFn;
+      close?: () => void;
+      nowMs: number;
     }
-
-    let roomKey = '';
-    let displayCode = '';
-    let isPublic = false;
-
-    if (opts.mode === 'public') {
-      roomKey = 'public:lobby';
-      displayCode = WS_GLOBAL_ROOM_ID;
-      isPublic = true;
-    } else if (opts.mode === 'private_host') {
-      const code = this.createUniquePrivateCode();
-      roomKey = `priv:${code}`;
-      displayCode = code;
-      isPublic = false;
-    } else if (opts.mode === 'private_join') {
-      const clean = normalizeRoomCode(opts.roomCode);
-      if (clean.length < WS_ROOM_CODE_MIN) {
-        return { ok: false, errorKey: 'invalidCode' };
-      }
-      roomKey = `priv:${clean}`;
-      if (!this.rooms.has(roomKey)) {
-        return { ok: false, errorKey: 'peerUnavailable' };
-      }
-      displayCode = clean;
-      isPublic = false;
-    } else {
-      return { ok: false, errorKey: 'joinFailed' };
-    }
-
-    const room = this.getOrCreateRoom(roomKey, displayCode, isPublic, nowMs);
-    if (!room) {
-      return { ok: false, errorKey: isPublic ? 'publicJoinFailed' : 'privateCreateFailed' };
-    }
-
-    const cleanReconnectKey = sanitizeSafeString(opts.reconnectKey, 64);
-    // Deduplicate same reconnect session silently so phones switching Wi-Fi/4G don't leave ghost players
-    if (cleanReconnectKey) {
+  ): { role: RoomRole; roomCode: string; roomKey: string; inLobby: boolean; started: boolean } {
+    // Deduplicate same reconnect session silently so mobile Wi-Fi/4G handoffs don't leave ghosts
+    if (opts.reconnectKey) {
       const staleIds: string[] = [];
       room.clients.forEach((existing, id) => {
-        if (existing.reconnectKey === cleanReconnectKey && id !== opts.clientId) {
+        if (existing.reconnectKey === opts.reconnectKey && id !== opts.clientId) {
           staleIds.push(id);
         }
       });
       for (const staleId of staleIds) {
         const oldClient = room.clients.get(staleId);
-        this.removeClientRecord(room, staleId, true);
+        this.removeClientRecord(room, staleId, false);
         try {
           oldClient?.close?.();
         } catch {
           // ignore close errors on stale sockets
         }
       }
-    }
-
-    if (room.clients.size >= WS_MAX_PLAYERS_PER_ROOM) {
-      return { ok: false, errorKey: isPublic ? 'publicJoinFailed' : 'joinFailed' };
     }
 
     const initialState = sanitizePlayerState(
@@ -456,9 +557,9 @@ export class MultiplayerRoomManager {
     const record: RoomClientRecord = {
       id: opts.clientId,
       roomKey: room.key,
-      reconnectKey: cleanReconnectKey,
-      joinedAt: nowMs,
-      lastSeenAt: nowMs,
+      reconnectKey: opts.reconnectKey,
+      joinedAt: opts.nowMs,
+      lastSeenAt: opts.nowMs,
       state: initialState,
       send: opts.send,
       close: opts.close,
@@ -473,6 +574,9 @@ export class MultiplayerRoomManager {
     }
 
     const role: RoomRole = room.leaderId === opts.clientId ? 'host' : 'client';
+    const willStartNow = room.isPublic && !room.started && room.clients.size >= room.targetPlayers;
+    const inLobby = room.isPublic && !room.started && !willStartNow;
+    const startedNow = room.started || willStartNow;
     const players = this.collectRoster(room);
 
     record.send({
@@ -481,6 +585,11 @@ export class MultiplayerRoomManager {
       roomCode: room.displayCode,
       role,
       leaderId: room.leaderId,
+      inLobby,
+      started: startedNow,
+      targetPlayers: room.targetPlayers,
+      lobbyPlayers: this.collectLobbyPlayers(room),
+      lobbyCounts: this.getLobbyCounts(),
       npcs: room.latestWorld.npcs,
       players,
       wave: room.latestWorld.wave,
@@ -490,10 +599,141 @@ export class MultiplayerRoomManager {
       objectiveTimer: room.latestWorld.objectiveTimer,
     });
 
-    // Push updated roster immediately to EVERY player in the room so earlier players see newcomers at once
+    // Immediately inform everyone in the room so earlier players see newcomers at once
     this.broadcastRoster(room);
 
-    return { ok: true, role, roomCode: room.displayCode, roomKey: room.key };
+    if (willStartNow) {
+      this.maybeStartPublicRoom(room);
+    } else if (inLobby) {
+      this.broadcastAllWaitingLobbyCounts();
+    }
+
+    return {
+      role,
+      roomCode: room.displayCode,
+      roomKey: room.key,
+      inLobby,
+      started: room.started,
+    };
+  }
+
+  /**
+   * Handle a client join request (public matchmaking lobby, create private room, or join private room).
+   */
+  public joinRoom(opts: {
+    clientId: string;
+    mode: 'public' | 'private_host' | 'private_join';
+    roomCode?: string;
+    targetPlayers?: number;
+    reconnectKey?: string;
+    playerState?: unknown;
+    send: RoomSendFn;
+    close?: () => void;
+    nowMs?: number;
+  }):
+    | { ok: true; role: RoomRole; roomCode: string; roomKey: string; inLobby: boolean; started: boolean }
+    | { ok: false; errorKey: string } {
+    const nowMs = opts.nowMs ?? Date.now();
+    const cleanReconnectKey = sanitizeSafeString(opts.reconnectKey, 64);
+
+    if (this.clientToRoom.has(opts.clientId)) {
+      this.leaveRoom(opts.clientId);
+    }
+
+    let room: RoomState | null = null;
+    if (opts.mode === 'public') {
+      // If reconnecting into an already-started public match, keep the player in that match
+      const existingActive = this.findRoomByReconnectKey(cleanReconnectKey, true);
+      if (existingActive && existingActive.started) {
+        room = existingActive;
+      } else {
+        const target = normalizeLobbySize(opts.targetPlayers, 2);
+        room = this.findOrCreateWaitingPublicRoom(target, nowMs);
+      }
+      if (!room) {
+        return { ok: false, errorKey: 'publicJoinFailed' };
+      }
+    } else if (opts.mode === 'private_host') {
+      const code = this.createUniquePrivateCode();
+      room = this.createRoom(`priv:${code}`, code, false, 4, true, nowMs);
+      if (!room) {
+        return { ok: false, errorKey: 'privateCreateFailed' };
+      }
+    } else if (opts.mode === 'private_join') {
+      const clean = normalizeRoomCode(opts.roomCode);
+      if (clean.length < WS_ROOM_CODE_MIN) {
+        return { ok: false, errorKey: 'invalidCode' };
+      }
+      room = this.rooms.get(`priv:${clean}`) ?? null;
+      if (!room) {
+        return { ok: false, errorKey: 'peerUnavailable' };
+      }
+    } else {
+      return { ok: false, errorKey: 'joinFailed' };
+    }
+
+    if (room.clients.size >= WS_MAX_PLAYERS_PER_ROOM) {
+      return { ok: false, errorKey: room.isPublic ? 'publicJoinFailed' : 'joinFailed' };
+    }
+
+    const joined = this.addClientToRoom(room, {
+      clientId: opts.clientId,
+      reconnectKey: cleanReconnectKey,
+      playerState: opts.playerState,
+      send: opts.send,
+      close: opts.close,
+      nowMs,
+    });
+
+    return { ok: true, ...joined };
+  }
+
+  /**
+   * Switch a waiting player inside the public lobby between 2 / 3 / 4 player queues.
+   */
+  public setLobbySize(clientId: string, rawSize: unknown, nowMs = Date.now()): boolean {
+    const roomKey = this.clientToRoom.get(clientId);
+    if (!roomKey) return false;
+    const currentRoom = this.rooms.get(roomKey);
+    if (!currentRoom || !currentRoom.isPublic || currentRoom.started) return false;
+    const client = currentRoom.clients.get(clientId);
+    if (!client) return false;
+
+    const target = normalizeLobbySize(rawSize, currentRoom.targetPlayers);
+    if (target === currentRoom.targetPlayers) {
+      this.broadcastLobbyUpdate(currentRoom);
+      return true;
+    }
+
+    // Remove from old waiting room cleanly without emitting a match kick
+    this.removeClientRecord(currentRoom, clientId, true);
+
+    const destRoom = this.findOrCreateWaitingPublicRoom(target, nowMs);
+    if (!destRoom) return false;
+
+    // Move client record directly into destination lobby bucket
+    client.roomKey = destRoom.key;
+    client.lastSeenAt = nowMs;
+    destRoom.clients.set(clientId, client);
+    destRoom.joinOrder.push(clientId);
+    this.clientToRoom.set(clientId, destRoom.key);
+    if (!destRoom.leaderId || !destRoom.clients.has(destRoom.leaderId)) {
+      destRoom.leaderId = clientId;
+    }
+
+    const role: RoomRole = destRoom.leaderId === clientId ? 'host' : 'client';
+    client.send({
+      type: 'role_change',
+      role,
+      leaderId: destRoom.leaderId,
+    });
+
+    this.broadcastRoster(destRoom);
+    const autoStarted = this.maybeStartPublicRoom(destRoom);
+    if (!autoStarted) {
+      this.broadcastAllWaitingLobbyCounts();
+    }
+    return true;
   }
 
   public leaveRoom(clientId: string): void {
@@ -527,6 +767,11 @@ export class MultiplayerRoomManager {
 
     sender.lastSeenAt = nowMs;
 
+    if (type === 'set_lobby_size') {
+      this.setLobbySize(clientId, msg.targetPlayers, nowMs);
+      return;
+    }
+
     if (type === 'player_hello' || type === 'player_state') {
       const prev = sender.state;
       const next = sanitizePlayerState(msg.state, clientId, prev.name);
@@ -537,6 +782,9 @@ export class MultiplayerRoomManager {
         prev.alive !== next.alive;
       if (rosterChanged) {
         this.broadcastRoster(room);
+        if (room.isPublic && !room.started && prev.name !== next.name) {
+          this.broadcastLobbyUpdate(room);
+        }
       } else {
         room.dirtyPlayers = true;
       }
@@ -545,6 +793,7 @@ export class MultiplayerRoomManager {
 
     if (type === 'npcs_sync') {
       if (room.leaderId !== clientId) return;
+      if (!room.started) return;
       const npcs = sanitizeNpcSnapshot(msg.npcs);
       const snapshot: RoomWorldSnapshot = {
         npcs,
@@ -572,12 +821,12 @@ export class MultiplayerRoomManager {
     }
 
     if (type === 'hit') {
+      if (!room.started) return;
       const targetId = sanitizeSafeString(msg.targetId, 64);
       if (!targetId || targetId === clientId) return;
       const weaponName = sanitizeSafeString(msg.weaponName, 24) || 'M4A1-X';
       const headshot = Boolean(msg.headshot);
 
-      // Direct PvP relay so player-vs-player damage isn't delayed or lost during leader failover
       const targetPlayer = room.clients.get(targetId);
       if (targetPlayer) {
         const damage = Math.round(clampNum(msg.damage, 1, 120, 0));
@@ -593,7 +842,6 @@ export class MultiplayerRoomManager {
         return;
       }
 
-      // NPC hit forwarded to authoritative room leader
       const leader = room.clients.get(room.leaderId);
       if (leader && leader.id !== clientId) {
         const damage = Math.round(clampNum(msg.damage, 1, 200, 0));
@@ -611,7 +859,7 @@ export class MultiplayerRoomManager {
     }
 
     if (type === 'hit_confirmed') {
-      if (room.leaderId !== clientId) return;
+      if (room.leaderId !== clientId || !room.started) return;
       const targetId = sanitizeSafeString(msg.targetId, 64);
       if (!targetId) return;
       this.broadcastRoom(
@@ -632,7 +880,7 @@ export class MultiplayerRoomManager {
     }
 
     if (type === 'player_damage') {
-      if (room.leaderId !== clientId) return;
+      if (room.leaderId !== clientId || !room.started) return;
       const targetId = sanitizeSafeString(msg.targetId, 64);
       const target = room.clients.get(targetId);
       if (!target) return;
@@ -650,7 +898,7 @@ export class MultiplayerRoomManager {
     }
 
     if (type === 'match_reset') {
-      if (room.leaderId !== clientId) return;
+      if (room.leaderId !== clientId || !room.started) return;
       room.latestWorld = emptyWorldSnapshot();
       this.broadcastRoom(room, { type: 'match_reset' }, clientId);
       return;

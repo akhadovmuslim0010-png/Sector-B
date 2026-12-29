@@ -325,45 +325,6 @@ export function buildWorldBackdrop(
   sunCore.scale.set(34, 34, 1);
   group.add(sunCore);
 
-  // 6. Instanced street rubble chunks
-  const rubbleGeo = new THREE.DodecahedronGeometry(0.18, 0);
-  const rubbleMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.concreteDarkMap,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.22,
-    roughnessMap: textures.concreteRough,
-    roughness: 1.0,
-    metalness: 0.04,
-  });
-  const rubbleCount = 130;
-  const rubbleInst = new THREE.InstancedMesh(rubbleGeo, rubbleMat, rubbleCount);
-  const tempCol = new THREE.Color();
-  const pos = new THREE.Vector3();
-  const scl = new THREE.Vector3();
-  const quat = new THREE.Quaternion();
-  const eul = new THREE.Euler();
-  const mat4 = new THREE.Matrix4();
-  for (let i = 0; i < rubbleCount; i++) {
-    const rx = ((i * 73) % 240) / 10 - 12;
-    const rz = ((i * 137) % 620) / 10 - 34;
-    const sx = 0.6 + ((i * 19) % 14) * 0.12;
-    const sy = 0.25 + ((i * 29) % 7) * 0.08;
-    const sz = 0.6 + ((i * 41) % 12) * 0.12;
-    eul.set(i * 0.6, i * 1.1, i * 0.4);
-    quat.setFromEuler(eul);
-    const ry = getTerrainHeight(rx, rz);
-    mat4.compose(pos.set(rx, ry + sy * 0.08 + 0.04, rz), quat, scl.set(sx, sy, sz));
-    rubbleInst.setMatrixAt(i, mat4);
-    const shade = 0.72 + ((i * 17) % 30) * 0.015;
-    tempCol.setRGB(shade, shade * 0.94, shade * 0.86);
-    rubbleInst.setColorAt(i, tempCol);
-  }
-  rubbleInst.instanceMatrix.needsUpdate = true;
-  if (rubbleInst.instanceColor) rubbleInst.instanceColor.needsUpdate = true;
-  rubbleInst.computeBoundingSphere();
-  group.add(rubbleInst);
-
   // 7. Batched static street decor (overhead cables, bent lamp poles, ridge radar bases)
   const decorGroup = new THREE.Group();
   const cableMat = new THREE.MeshBasicMaterial({ color: 0x1e1d1b });

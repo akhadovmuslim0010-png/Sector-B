@@ -3,7 +3,129 @@ import { batchStaticGroupMeshes } from './meshBatching';
 import { getTerrainHeight, getTerrainNormal, isOnRoad } from './rules';
 import type { GameTextureSet } from './textures';
 import { ARENA_COLLIDERS, type RectCollider } from './types';
-import { applyBoxWorldUVs, mulberry32 } from './utils';
+import { applyBoxWorldUVs } from './utils';
+
+interface SharedTerrainMaterials {
+  containerBodies: Map<number, THREE.MeshStandardMaterial>;
+  containerFrame: THREE.MeshStandardMaterial;
+  containerSkirt: THREE.MeshStandardMaterial;
+  watchSteel: THREE.MeshStandardMaterial;
+  watchWood: THREE.MeshStandardMaterial;
+  watchBag: THREE.MeshStandardMaterial;
+  watchRoof: THREE.MeshStandardMaterial;
+  truckHulls: Map<number, THREE.MeshStandardMaterial>;
+  truckCanvases: Map<number, THREE.MeshStandardMaterial>;
+  truckChassis: THREE.MeshStandardMaterial;
+  truckTire: THREE.MeshStandardMaterial;
+  truckGlass: THREE.MeshStandardMaterial;
+  truckShadow: THREE.MeshBasicMaterial;
+  bunkerWall: THREE.MeshStandardMaterial;
+  bunkerCap: THREE.MeshStandardMaterial;
+  warehouseConcrete: THREE.MeshStandardMaterial;
+  warehouseRoof: THREE.MeshStandardMaterial;
+  warehouseDarkBay: THREE.MeshStandardMaterial;
+}
+
+const _sharedTerrainMats = new WeakMap<GameTextureSet, SharedTerrainMaterials>();
+
+function getSharedTerrainMaterials(textures: GameTextureSet): SharedTerrainMaterials {
+  const existing = _sharedTerrainMats.get(textures);
+  if (existing) return existing;
+  const mats: SharedTerrainMaterials = {
+    containerBodies: new Map(),
+    containerFrame: new THREE.MeshStandardMaterial({
+      color: 0x26282a,
+      roughness: 0.58,
+      metalness: 0.72,
+    }),
+    containerSkirt: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.concreteDarkMap,
+      roughness: 0.96,
+    }),
+    watchSteel: new THREE.MeshStandardMaterial({
+      color: 0x3a3d3f,
+      roughness: 0.56,
+      metalness: 0.72,
+    }),
+    watchWood: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.woodMap,
+      bumpMap: textures.woodBump,
+      bumpScale: 0.14,
+      roughnessMap: textures.woodRough,
+      roughness: 1.0,
+    }),
+    watchBag: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.sandbagMap,
+      bumpMap: textures.sandbagBump,
+      bumpScale: 0.12,
+      roughnessMap: textures.sandbagRough,
+      roughness: 1.0,
+    }),
+    watchRoof: new THREE.MeshStandardMaterial({
+      color: 0x4b5146,
+      bumpMap: textures.rustCarBump,
+      bumpScale: 0.06,
+      roughnessMap: textures.rustCarRough,
+      roughness: 0.84,
+      metalness: 0.42,
+    }),
+    truckHulls: new Map(),
+    truckCanvases: new Map(),
+    truckChassis: new THREE.MeshStandardMaterial({ color: 0x1e2022, roughness: 0.85, metalness: 0.5 }),
+    truckTire: new THREE.MeshStandardMaterial({ color: 0x18181a, roughness: 0.95, metalness: 0.03 }),
+    truckGlass: new THREE.MeshStandardMaterial({
+      color: 0x1e2c36,
+      roughness: 0.18,
+      metalness: 0.72,
+    }),
+    truckShadow: new THREE.MeshBasicMaterial({
+      map: textures.contactShadowMap,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    }),
+    bunkerWall: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.concreteMap,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.2,
+      roughnessMap: textures.concreteRough,
+      roughness: 1.0,
+      metalness: 0.03,
+    }),
+    bunkerCap: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.sandbagMap,
+      bumpMap: textures.sandbagBump,
+      bumpScale: 0.1,
+      roughnessMap: textures.sandbagRough,
+      roughness: 1.0,
+    }),
+    warehouseConcrete: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: textures.concreteMap,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.2,
+      roughnessMap: textures.concreteRough,
+      roughness: 1.0,
+      metalness: 0.05,
+    }),
+    warehouseRoof: new THREE.MeshStandardMaterial({
+      color: 0x3b3e42,
+      bumpMap: textures.rustCarBump,
+      bumpScale: 0.1,
+      roughnessMap: textures.rustCarRough,
+      roughness: 0.82,
+      metalness: 0.58,
+    }),
+    warehouseDarkBay: new THREE.MeshStandardMaterial({ color: 0x161718, roughness: 0.95 }),
+  };
+  _sharedTerrainMats.set(textures, mats);
+  return mats;
+}
 
 
 /**
@@ -351,21 +473,22 @@ export function createShippingContainer(
           ? 0x9b8662
           : 0x45503a; // olive military default
 
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: palette,
-    map: textures.rustCarMap,
-    bumpMap: textures.rustCarBump,
-    bumpScale: 0.075,
-    roughnessMap: textures.rustCarRough,
-    roughness: 0.9,
-    metalness: 0.42,
-    envMapIntensity: 0.45,
-  });
-  const frameMat = new THREE.MeshStandardMaterial({
-    color: 0x26282a,
-    roughness: 0.58,
-    metalness: 0.72,
-  });
+  const shared = getSharedTerrainMaterials(textures);
+  let bodyMat = shared.containerBodies.get(palette);
+  if (!bodyMat) {
+    bodyMat = new THREE.MeshStandardMaterial({
+      color: palette,
+      map: textures.rustCarMap,
+      bumpMap: textures.rustCarBump,
+      bumpScale: 0.075,
+      roughnessMap: textures.rustCarRough,
+      roughness: 0.9,
+      metalness: 0.42,
+      envMapIntensity: 0.45,
+    });
+    shared.containerBodies.set(palette, bodyMat);
+  }
+  const frameMat = shared.containerFrame;
 
   // Main container box with world-scale UVs
   const bodyGeo = new THREE.BoxGeometry(c.w, c.h, c.d);
@@ -401,12 +524,7 @@ export function createShippingContainer(
   }
 
   // Concrete leveling foundation pad extending below slope so container never floats
-  const skirtMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.concreteDarkMap,
-    roughness: 0.96,
-  });
-  const skirt = new THREE.Mesh(new THREE.BoxGeometry(c.w + 0.1, 1.8, c.d + 0.1), skirtMat);
+  const skirt = new THREE.Mesh(new THREE.BoxGeometry(c.w + 0.1, 1.8, c.d + 0.1), shared.containerSkirt);
   skirt.position.y = -0.89;
   g.add(skirt);
 
@@ -426,35 +544,11 @@ export function createWatchtower(
   const baseY = getTerrainHeight(c.x, c.z);
   g.position.set(c.x, baseY, c.z);
 
-  const steelMat = new THREE.MeshStandardMaterial({
-    color: 0x3a3d3f,
-    roughness: 0.56,
-    metalness: 0.72,
-  });
-  const woodMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.woodMap,
-    bumpMap: textures.woodBump,
-    bumpScale: 0.14,
-    roughnessMap: textures.woodRough,
-    roughness: 1.0,
-  });
-  const bagMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.sandbagMap,
-    bumpMap: textures.sandbagBump,
-    bumpScale: 0.12,
-    roughnessMap: textures.sandbagRough,
-    roughness: 1.0,
-  });
-  const roofMat = new THREE.MeshStandardMaterial({
-    color: 0x4b5146,
-    bumpMap: textures.rustCarBump,
-    bumpScale: 0.06,
-    roughnessMap: textures.rustCarRough,
-    roughness: 0.84,
-    metalness: 0.42,
-  });
+  const shared = getSharedTerrainMaterials(textures);
+  const steelMat = shared.watchSteel;
+  const woodMat = shared.watchWood;
+  const bagMat = shared.watchBag;
+  const roofMat = shared.watchRoof;
 
   const deckH = Math.max(5.0, c.h - 3.2);
   const hw = c.w * 0.44;
@@ -546,32 +640,38 @@ export function createArmoredTruck(
   g.position.set(c.x, baseY, c.z);
   g.rotation.y = c.rotY ?? 0;
 
+  const shared = getSharedTerrainMaterials(textures);
   const hullColor = c.variant === 'desert' ? 0x9b8662 : 0x4b533e;
-  const hullMat = new THREE.MeshStandardMaterial({
-    color: hullColor,
-    bumpMap: textures.rustCarBump,
-    bumpScale: 0.055,
-    roughnessMap: textures.rustCarRough,
-    roughness: 0.78,
-    metalness: 0.34,
-    envMapIntensity: 0.45,
-  });
-  const canvasMat = new THREE.MeshStandardMaterial({
-    color: c.variant === 'desert' ? 0x867454 : 0x3f4335,
-    map: textures.sandbagMap,
-    bumpMap: textures.sandbagBump,
-    bumpScale: 0.08,
-    roughnessMap: textures.sandbagRough,
-    roughness: 1.0,
-    metalness: 0.02,
-  });
-  const chassisMat = new THREE.MeshStandardMaterial({ color: 0x1e2022, roughness: 0.85, metalness: 0.5 });
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x18181a, roughness: 0.95, metalness: 0.03 });
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: 0x1e2c36,
-    roughness: 0.18,
-    metalness: 0.72,
-  });
+  let hullMat = shared.truckHulls.get(hullColor);
+  if (!hullMat) {
+    hullMat = new THREE.MeshStandardMaterial({
+      color: hullColor,
+      bumpMap: textures.rustCarBump,
+      bumpScale: 0.055,
+      roughnessMap: textures.rustCarRough,
+      roughness: 0.78,
+      metalness: 0.34,
+      envMapIntensity: 0.45,
+    });
+    shared.truckHulls.set(hullColor, hullMat);
+  }
+  const canvasColor = c.variant === 'desert' ? 0x867454 : 0x3f4335;
+  let canvasMat = shared.truckCanvases.get(canvasColor);
+  if (!canvasMat) {
+    canvasMat = new THREE.MeshStandardMaterial({
+      color: canvasColor,
+      map: textures.sandbagMap,
+      bumpMap: textures.sandbagBump,
+      bumpScale: 0.08,
+      roughnessMap: textures.sandbagRough,
+      roughness: 1.0,
+      metalness: 0.02,
+    });
+    shared.truckCanvases.set(canvasColor, canvasMat);
+  }
+  const chassisMat = shared.truckChassis;
+  const tireMat = shared.truckTire;
+  const glassMat = shared.truckGlass;
 
   // Heavy steel chassis frame
   const chassis = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.55, 6.8), chassisMat);
@@ -633,12 +733,7 @@ export function createArmoredTruck(
   // Contact shadow disc
   const sh = new THREE.Mesh(
     new THREE.PlaneGeometry(4.2, 8.2),
-    new THREE.MeshBasicMaterial({
-      map: textures.contactShadowMap,
-      transparent: true,
-      opacity: 0.72,
-      depthWrite: false,
-    })
+    shared.truckShadow
   );
   sh.rotation.x = -Math.PI * 0.5;
   sh.position.y = 0.04;
@@ -662,31 +757,15 @@ export function createBunkerWall(
 
   const geo = new THREE.BoxGeometry(c.w, c.h + 2.2, c.d);
   applyBoxWorldUVs(geo, 3.2);
-  const wallMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.concreteMap,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.2,
-    roughnessMap: textures.concreteRough,
-    roughness: 1.0,
-    metalness: 0.03,
-  });
-  const wall = new THREE.Mesh(geo, wallMat);
+  const shared = getSharedTerrainMaterials(textures);
+  const wall = new THREE.Mesh(geo, shared.bunkerWall);
   wall.position.y = (c.h - 2.2) * 0.5;
   wall.castShadow = !isSoftwareGl;
   wall.receiveShadow = !isSoftwareGl;
   g.add(wall);
 
   // Earth/sandbag top crown along blast wall
-  const capMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.sandbagMap,
-    bumpMap: textures.sandbagBump,
-    bumpScale: 0.1,
-    roughnessMap: textures.sandbagRough,
-    roughness: 1.0,
-  });
-  const cap = new THREE.Mesh(new THREE.BoxGeometry(c.w + 0.16, 0.34, c.d + 0.16), capMat);
+  const cap = new THREE.Mesh(new THREE.BoxGeometry(c.w + 0.16, 0.34, c.d + 0.16), shared.bunkerCap);
   cap.position.y = c.h + 0.14;
   g.add(cap);
 
@@ -708,24 +787,10 @@ export function createWarehouse(
 
   const wallGeo = new THREE.BoxGeometry(c.w, c.h + 2.8, c.d);
   applyBoxWorldUVs(wallGeo, 4.4);
-  const concreteMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.concreteMap,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.2,
-    roughnessMap: textures.concreteRough,
-    roughness: 1.0,
-    metalness: 0.05,
-  });
-  const roofMat = new THREE.MeshStandardMaterial({
-    color: 0x3b3e42,
-    bumpMap: textures.rustCarBump,
-    bumpScale: 0.1,
-    roughnessMap: textures.rustCarRough,
-    roughness: 0.82,
-    metalness: 0.58,
-  });
-  const darkBayMat = new THREE.MeshStandardMaterial({ color: 0x161718, roughness: 0.95 });
+  const shared = getSharedTerrainMaterials(textures);
+  const concreteMat = shared.warehouseConcrete;
+  const roofMat = shared.warehouseRoof;
+  const darkBayMat = shared.warehouseDarkBay;
 
   const body = new THREE.Mesh(wallGeo, concreteMat);
   body.position.y = (c.h - 2.8) * 0.5;
@@ -838,57 +903,14 @@ function isNearAnyCollider(x: number, z: number, pad: number): boolean {
 
 /**
  * Instanced real-world environmental scatter across 500m x 500m:
- * boulders, Mediterranean pines/cypress trees, scrub bushes, building rubble, and roadside utility poles.
+ * roadside utility poles (ground rocks removed for higher FPS).
  */
 export function createEnvironmentInstances(
   textures: GameTextureSet,
-  isSoftwareGl: boolean
+  _isSoftwareGl: boolean
 ): THREE.Group {
   const group = new THREE.Group();
   group.name = 'EnvironmentScatter500m';
-  const rand = mulberry32(2026);
-  const dummy = new THREE.Object3D();
-
-  // 1. Multi-tone arid boulders & rocky outcrops (260 instances)
-  const rockGeo = new THREE.DodecahedronGeometry(1.0, 1);
-  const rockMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    map: textures.rockMap,
-    bumpMap: textures.rockBump,
-    bumpScale: 0.36,
-    roughnessMap: textures.rockRough,
-    roughness: 1.0,
-    metalness: 0.04,
-  });
-  const rockCount = 260;
-  const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
-  rocks.castShadow = false;
-  rocks.receiveShadow = !isSoftwareGl;
-  const rockTint = new THREE.Color();
-  let ri = 0;
-  for (let tries = 0; tries < 900 && ri < rockCount; tries++) {
-    const x = (rand() * 2 - 1) * 265;
-    const z = (rand() * 2 - 1) * 265;
-    if (isOnRoad(x, z)) continue;
-    if (Math.abs(x) < 22 && Math.abs(z) < 42) continue; // Keep central street clear
-    if (isNearAnyCollider(x, z, 3.2)) continue;
-    const y = getTerrainHeight(x, z);
-    const s = 0.7 + rand() * 2.4;
-    dummy.position.set(x, y - s * 0.26, z);
-    dummy.rotation.set(rand() * 3, rand() * Math.PI * 2, rand() * 3);
-    dummy.scale.set(s * (1.1 + rand() * 0.65), s * (0.55 + rand() * 0.45), s * (0.95 + rand() * 0.6));
-    dummy.updateMatrix();
-    rocks.setMatrixAt(ri, dummy.matrix);
-    const shade = 0.76 + rand() * 0.34;
-    rockTint.setRGB(shade * 1.04, shade * 0.98, shade * 0.9);
-    rocks.setColorAt(ri, rockTint);
-    ri++;
-  }
-  rocks.count = ri;
-  rocks.instanceMatrix.needsUpdate = true;
-  if (rocks.instanceColor) rocks.instanceColor.needsUpdate = true;
-  rocks.computeBoundingSphere();
-  group.add(rocks);
 
   // Trees & bushes are rendered exclusively via 6 real GLB tree species + 2 GLB bush models
   // (instanced in deltaForceMap.ts) for crisp silhouettes and zero primitive cone geometry.

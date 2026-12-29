@@ -74,6 +74,20 @@ export interface PlayerNetState {
   alive: boolean;
 }
 
+export type LobbySize = 2 | 3 | 4;
+
+export interface LobbyPlayerInfo {
+  id: string;
+  name: string;
+  isHost: boolean;
+}
+
+export interface LobbyCounts {
+  2: number;
+  3: number;
+  4: number;
+}
+
 export interface MpSnapshot {
   active: boolean;
   role: MpRole;
@@ -83,6 +97,10 @@ export interface MpSnapshot {
   peerId: string;
   playerCount: number;
   errorMessage: string | null;
+  inLobby: boolean;
+  lobbyTarget: LobbySize;
+  lobbyPlayers: LobbyPlayerInfo[];
+  lobbyCounts: LobbyCounts;
 }
 
 export type MpPacket =
@@ -97,6 +115,25 @@ export type MpPacket =
       redScore: number;
       captureProgress: number;
       objectiveTimer: number;
+      inLobby?: boolean;
+      started?: boolean;
+      targetPlayers?: LobbySize;
+      lobbyPlayers?: LobbyPlayerInfo[];
+      lobbyCounts?: LobbyCounts;
+    }
+  | {
+      type: 'lobby_update';
+      targetPlayers: LobbySize;
+      leaderId: string;
+      players: LobbyPlayerInfo[];
+      counts: LobbyCounts;
+    }
+  | {
+      type: 'match_start';
+      roomCode: string;
+      targetPlayers: LobbySize;
+      leaderId: string;
+      players: PlayerNetState[];
     }
   | {
       type: 'player_hello';
@@ -440,6 +477,10 @@ export function offlineMpSnapshot(): MpSnapshot {
     peerId: '',
     playerCount: 1,
     errorMessage: null,
+    inLobby: false,
+    lobbyTarget: 2,
+    lobbyPlayers: [],
+    lobbyCounts: { 2: 0, 3: 0, 4: 0 },
   };
 }
 
@@ -510,11 +551,12 @@ export interface PeerMultiplayerCallbacks {
   onPeerLeft?: (peerId: string) => void;
   onMatchReset?: () => void;
   onRoleChange?: (role: 'host' | 'client', leaderId: string) => void;
+  onMatchStart?: (msg: Extract<MpPacket, { type: 'match_start' }>) => void;
 }
 
 type TransportKind = 'none' | 'ws' | 'peerjs';
 
-const WS_CONNECT_TIMEOUT_MS = 4500;
+const WS_CONNECT_TIMEOUT_MS = 10000;
 const WS_MAX_RECONNECT_ATTEMPTS = 4;
 const WS_PING_INTERVAL_MS = 12000;
 
@@ -537,7 +579,11 @@ export class PeerMultiplayer {
   private wsPingTimer: number | null = null;
   private wsReconnectAttempts = 0;
   private wsReconnectKey = makeReconnectKey();
-  private wsDesiredJoin: { mode: 'public' | 'private_host' | 'private_join'; roomCode: string } | null = null;
+  private wsDesiredJoin: {
+    mode: 'public' | 'private_host' | 'private_join';
+    roomCode: string;
+    targetPlayers: LobbySize;
+  } | null = null;
   private peer: PeerJsInstance | null = null;
   private hostConn: PeerJsDataConnection | null = null;
   private clientConns = new Map<string, PeerJsDataConnection>();
@@ -554,7 +600,11 @@ export class PeerMultiplayer {
   }
 
   public getSnapshot(): MpSnapshot {
-    return { ...this.status };
+    return {
+      ...this.status,
+      lobbyPlayers: this.status.lobbyPlayers.slice(),
+      lobbyCounts: { ...this.status.lobbyCounts },
+    };
   }
 
   public isActive(): boolean {
@@ -602,9 +652,33 @@ export class PeerMultiplayer {
     }
   }
 
+  /**
+   * Switch the player's target public lobby queue size (2 / 3 / 4) while waiting in the lobby.
+   */
+  public setPublicLobbySize(size: LobbySize): void {
+    const safeSize: LobbySize = size === 3 ? 3 : size === 4 ? 4 : 2;
+    this.updateStatus({ lobbyTarget: safeSize });
+    if (this.wsDesiredJoin && this.wsDesiredJoin.mode === 'public') {
+      this.wsDesiredJoin.targetPlayers = safeSize;
+    }
+    if (this.transport === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN && this.status.inLobby) {
+      this.sendWs({ type: 'set_lobby_size', targetPlayers: safeSize }, false);
+    }
+  }
+
   private updateStatus(patch: Partial<MpSnapshot>): void {
     const prev = this.status;
     this.status = { ...prev, ...patch };
+    const playersChanged =
+      prev.lobbyPlayers.length !== this.status.lobbyPlayers.length ||
+      prev.lobbyPlayers.some((p, i) => {
+        const next = this.status.lobbyPlayers[i];
+        return !next || p.id !== next.id || p.name !== next.name || p.isHost !== next.isHost;
+      });
+    const countsChanged =
+      prev.lobbyCounts[2] !== this.status.lobbyCounts[2] ||
+      prev.lobbyCounts[3] !== this.status.lobbyCounts[3] ||
+      prev.lobbyCounts[4] !== this.status.lobbyCounts[4];
     if (
       prev.active !== this.status.active ||
       prev.role !== this.status.role ||
@@ -613,7 +687,11 @@ export class PeerMultiplayer {
       prev.roomCode !== this.status.roomCode ||
       prev.peerId !== this.status.peerId ||
       prev.playerCount !== this.status.playerCount ||
-      prev.errorMessage !== this.status.errorMessage
+      prev.errorMessage !== this.status.errorMessage ||
+      prev.inLobby !== this.status.inLobby ||
+      prev.lobbyTarget !== this.status.lobbyTarget ||
+      playersChanged ||
+      countsChanged
     ) {
       this.cb.onStatusChange(this.getSnapshot());
     }
@@ -707,7 +785,8 @@ export class PeerMultiplayer {
    * symmetric NAT, or strict Wi-Fi all connect reliably with automatic leader failover.
    * Falls back to PeerJS P2P only if `/ws` is unreachable (e.g., static-only hosting).
    */
-  public async joinPublicMatch(): Promise<MpRole> {
+  public async joinPublicMatch(targetPlayers: LobbySize = 2): Promise<MpRole> {
+    const safeTarget: LobbySize = targetPlayers === 3 ? 3 : targetPlayers === 4 ? 4 : 2;
     const seq = ++this.sessionSeq;
     this.disconnect(false);
     this.updateStatus({
@@ -719,14 +798,25 @@ export class PeerMultiplayer {
       peerId: '',
       playerCount: 1,
       errorMessage: null,
+      inLobby: false,
+      lobbyTarget: safeTarget,
+      lobbyPlayers: [],
+      lobbyCounts: { 2: 0, 3: 0, 4: 0 },
     });
 
-    const wsRes = await this.connectViaWebSocket('public', '', seq);
+    let wsRes = await this.connectViaWebSocket('public', '', seq, false, safeTarget);
     if (seq !== this.sessionSeq) return 'offline';
+    if (wsRes.status === 'unavailable') {
+      // One quick retry so Cloud Run / proxy cold-starts never split incognito tabs onto PeerJS
+      await new Promise((r) => window.setTimeout(r, 450));
+      if (seq !== this.sessionSeq) return 'offline';
+      wsRes = await this.connectViaWebSocket('public', '', seq, false, safeTarget);
+      if (seq !== this.sessionSeq) return 'offline';
+    }
     if (wsRes.status === 'connected') return wsRes.role;
     if (wsRes.status === 'app_error') return 'offline';
 
-    // Fallback: serverless PeerJS P2P when /ws endpoint is unavailable
+    // Fallback: serverless PeerJS P2P only when /ws endpoint is completely unavailable
     let PeerCtor: PeerJsCtor;
     try {
       PeerCtor = await ensurePeerJsLoaded();
@@ -883,7 +973,8 @@ export class PeerMultiplayer {
     mode: 'public' | 'private_host' | 'private_join',
     roomCode: string,
     seq: number,
-    isReconnect = false
+    isReconnect = false,
+    targetPlayers: LobbySize = 2
   ): Promise<
     | { status: 'connected'; role: 'host' | 'client'; roomCode: string }
     | { status: 'app_error' }
@@ -894,7 +985,7 @@ export class PeerMultiplayer {
     }
 
     const wsUrl = buildWsUrl(window.location.protocol, window.location.host);
-    this.wsDesiredJoin = { mode, roomCode };
+    this.wsDesiredJoin = { mode, roomCode, targetPlayers };
 
     return new Promise((resolve) => {
       let settled = false;
@@ -955,6 +1046,7 @@ export class PeerMultiplayer {
             type: 'join',
             mode,
             roomCode: roomCode || undefined,
+            targetPlayers: mode === 'public' ? targetPlayers : undefined,
             reconnectKey: this.wsReconnectKey,
             state: this.cb.getLocalPlayerState(''),
           },
@@ -1006,10 +1098,13 @@ export class PeerMultiplayer {
           const assignedRole: 'host' | 'client' = msg.role === 'host' ? 'host' : 'client';
           const displayCode =
             msg.roomCode === 'PUBLIC' || !msg.roomCode ? 'ÜMUMİ' : msg.roomCode;
-          // Ensure future reconnects rejoin the exact created private room code
+          const nextTarget: LobbySize =
+            msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : msg.targetPlayers === 2 ? 2 : targetPlayers;
+          const inLobby = Boolean(msg.inLobby);
           this.wsDesiredJoin = {
             mode: mode === 'public' ? 'public' : 'private_join',
             roomCode: mode === 'public' ? '' : msg.roomCode || roomCode,
+            targetPlayers: nextTarget,
           };
           this.updateStatus({
             active: true,
@@ -1020,6 +1115,10 @@ export class PeerMultiplayer {
             peerId: msg.assignedId,
             playerCount: Math.max(1, msg.players.length),
             errorMessage: null,
+            inLobby,
+            lobbyTarget: nextTarget,
+            lobbyPlayers: Array.isArray(msg.lobbyPlayers) ? msg.lobbyPlayers : [],
+            lobbyCounts: msg.lobbyCounts ? { ...msg.lobbyCounts } : this.status.lobbyCounts,
           });
           this.startWsLoops();
           if (isReconnect) {
@@ -1027,6 +1126,36 @@ export class PeerMultiplayer {
           }
           this.cb.onWelcome?.({ ...msg, roomCode: displayCode });
           done({ status: 'connected', role: assignedRole, roomCode: displayCode });
+          return;
+        }
+
+        if (msg.type === 'lobby_update') {
+          const nextTarget: LobbySize =
+            msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : 2;
+          this.updateStatus({
+            lobbyTarget: nextTarget,
+            lobbyPlayers: Array.isArray(msg.players) ? msg.players : [],
+            lobbyCounts: msg.counts ? { ...msg.counts } : this.status.lobbyCounts,
+            playerCount: Math.max(1, Array.isArray(msg.players) ? msg.players.length : 1),
+          });
+          return;
+        }
+
+        if (msg.type === 'match_start') {
+          const displayCode =
+            msg.roomCode === 'PUBLIC' || !msg.roomCode ? 'ÜMUMİ' : msg.roomCode;
+          const nextTarget: LobbySize =
+            msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : 2;
+          this.lastNpcBroadcastAt = 0;
+          this.updateStatus({
+            inLobby: false,
+            roomCode: displayCode,
+            lobbyTarget: nextTarget,
+            playerCount: Math.max(1, msg.players.length),
+            errorMessage: null,
+          });
+          this.cb.onPlayersSync?.(msg.players);
+          this.cb.onMatchStart?.({ ...msg, roomCode: displayCode });
           return;
         }
 
