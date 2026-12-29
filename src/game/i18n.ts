@@ -33,7 +33,9 @@ export type MpMessageKey =
   | 'hostDisconnected'
   | 'joinFailed'
   | 'peerUnavailable'
-  | 'networkError';
+  | 'networkError'
+  | 'nicknameRequired'
+  | 'nicknameTooShort';
 
 export interface LocalizedTextPair {
   name: string;
@@ -69,6 +71,9 @@ export interface TranslationBundle {
     msUnit: string;
   };
   title: {
+    nicknameLabel: string;
+    nicknamePlaceholder: string;
+    nicknameAria: string;
     publicRoom: string;
     createPrivate: string;
     getCode: string;
@@ -243,6 +248,9 @@ const AZ: TranslationBundle = {
     msUnit: 'ms',
   },
   title: {
+    nicknameLabel: 'LƏQƏB (MULTİPLAYER)',
+    nicknamePlaceholder: 'LƏQƏBİNİZİ DAXİL EDİN',
+    nicknameAria: 'Multiplayer ləqəbi',
     publicRoom: 'ÜMUMİ OTAQ',
     createPrivate: 'ÖZƏL OTAQ YARAT',
     getCode: 'KOD AL',
@@ -479,6 +487,8 @@ const AZ: TranslationBundle = {
       joinFailed: 'Otağa qoşulmaq mümkün olmadı',
       peerUnavailable: 'Bu kodla aktiv otaq tapılmadı',
       networkError: 'Şəbəkə bağlantısı xətası',
+      nicknameRequired: 'Multiplayer üçün ləqəb daxil edin',
+      nicknameTooShort: 'Ləqəb ən azı 2 simvol olmalıdır',
     },
   },
 };
@@ -512,6 +522,9 @@ const TR: TranslationBundle = {
     msUnit: 'ms',
   },
   title: {
+    nicknameLabel: 'TAKMA AD (ÇOK OYUNCULU)',
+    nicknamePlaceholder: 'TAKMA ADINIZI GİRİN',
+    nicknameAria: 'Çok oyunculu takma adı',
     publicRoom: 'GENEL ODA',
     createPrivate: 'ÖZEL ODA OLUŞTUR',
     getCode: 'KOD AL',
@@ -748,6 +761,8 @@ const TR: TranslationBundle = {
       joinFailed: 'Odaya katılınamadı',
       peerUnavailable: 'Bu kodla aktif oda bulunamadı',
       networkError: 'Ağ bağlantı hatası',
+      nicknameRequired: 'Çok oyunculu için takma ad girin',
+      nicknameTooShort: 'Takma ad en az 2 karakter olmalıdır',
     },
   },
 };
@@ -781,6 +796,9 @@ const EN: TranslationBundle = {
     msUnit: 'ms',
   },
   title: {
+    nicknameLabel: 'CALLSIGN (MULTIPLAYER)',
+    nicknamePlaceholder: 'ENTER YOUR NICKNAME',
+    nicknameAria: 'Multiplayer nickname',
     publicRoom: 'PUBLIC MATCH',
     createPrivate: 'CREATE PRIVATE ROOM',
     getCode: 'GET CODE',
@@ -1017,6 +1035,8 @@ const EN: TranslationBundle = {
       joinFailed: 'Could not join room',
       peerUnavailable: 'No active room found with that code',
       networkError: 'Network connection error',
+      nicknameRequired: 'Enter a nickname for multiplayer',
+      nicknameTooShort: 'Nickname must be at least 2 characters',
     },
   },
 };
@@ -1050,6 +1070,9 @@ const RU: TranslationBundle = {
     msUnit: 'мс',
   },
   title: {
+    nicknameLabel: 'НИКНЕЙМ (МУЛЬТИПЛЕЕР)',
+    nicknamePlaceholder: 'ВВЕДИТЕ ВАШ НИКНЕЙМ',
+    nicknameAria: 'Никнейм для мультиплеера',
     publicRoom: 'ОБЩАЯ КОМНАТА',
     createPrivate: 'СОЗДАТЬ КОМНАТУ',
     getCode: 'КОД',
@@ -1286,6 +1309,8 @@ const RU: TranslationBundle = {
       joinFailed: 'Не удалось войти в комнату',
       peerUnavailable: 'Активная комната с таким кодом не найдена',
       networkError: 'Ошибка сетевого соединения',
+      nicknameRequired: 'Введите никнейм для мультиплеера',
+      nicknameTooShort: 'Никнейм должен содержать минимум 2 символа',
     },
   },
 };

@@ -11,6 +11,7 @@ import {
   type LanguageCode,
 } from './game/i18n';
 import { loadSavedLoadouts, type AllLoadouts } from './game/loadout';
+import { loadSavedNickname, saveNickname, validateNickname } from './game/multiplayer';
 import type { PerfMode } from './game/perfGovernor';
 import type { HudSnapshot, RunStats, WeaponId } from './game/types';
 
@@ -29,6 +30,7 @@ export default function App() {
   const [gunsmithOpen, setGunsmithOpen] = useState(false);
   const [loadouts, setLoadouts] = useState<AllLoadouts>(() => loadSavedLoadouts());
   const [lang, setLang] = useState<LanguageCode>(() => loadSavedLanguage());
+  const [nickname, setNickname] = useState<string>(() => loadSavedNickname());
 
   useEffect(() => {
     syncDocumentLanguage(lang);
@@ -59,6 +61,10 @@ export default function App() {
       }
     );
     engine.setLanguage(loadSavedLanguage());
+    const savedNick = loadSavedNickname();
+    if (savedNick) {
+      engine.setPlayerCallsign(savedNick);
+    }
     engineRef.current = engine;
 
     const params = new URLSearchParams(window.location.search);
@@ -111,17 +117,38 @@ export default function App() {
     engineRef.current?.leaveMultiplayer();
   }, []);
 
-  const handleJoinPublic = useCallback(() => {
-    void engineRef.current?.startPublicMatch();
+  const handleChangeNickname = useCallback((next: string) => {
+    setNickname(next);
+    saveNickname(next);
+    const trimmed = next.trim();
+    if (trimmed) {
+      engineRef.current?.setPlayerCallsign(trimmed);
+    }
   }, []);
+
+  const handleJoinPublic = useCallback(() => {
+    const check = validateNickname(nickname);
+    if (!check.ok) return;
+    saveNickname(check.value);
+    engineRef.current?.setPlayerCallsign(check.value);
+    void engineRef.current?.startPublicMatch();
+  }, [nickname]);
 
   const handleHostPrivate = useCallback(() => {
+    const check = validateNickname(nickname);
+    if (!check.ok) return;
+    saveNickname(check.value);
+    engineRef.current?.setPlayerCallsign(check.value);
     void engineRef.current?.hostPrivateMatch();
-  }, []);
+  }, [nickname]);
 
   const handleJoinPrivate = useCallback((code: string) => {
+    const check = validateNickname(nickname);
+    if (!check.ok) return;
+    saveNickname(check.value);
+    engineRef.current?.setPlayerCallsign(check.value);
     void engineRef.current?.joinPrivateMatch(code);
-  }, []);
+  }, [nickname]);
 
   const handleToggleMute = useCallback(() => {
     engineRef.current?.toggleMute();
@@ -223,6 +250,7 @@ export default function App() {
           bestScore={hud.bestScore}
           lastStats={lastStats}
           mp={hud.mp}
+          nickname={nickname}
           perf={{
             mode: hud.perfMode,
             tier: hud.perfTier,
@@ -234,6 +262,7 @@ export default function App() {
           }}
           isMobile={isMobile}
           onChangeLanguage={handleChangeLanguage}
+          onChangeNickname={handleChangeNickname}
           onStart={handleStart}
           onJoinPublic={handleJoinPublic}
           onHostPrivate={handleHostPrivate}

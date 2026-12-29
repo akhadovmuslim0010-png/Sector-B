@@ -1,12 +1,17 @@
-import { useState } from 'react';
-import { Check, Copy, Gauge, Globe, KeyRound, Loader2, LogIn, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Check, Copy, Gauge, Globe, KeyRound, Loader2, LogIn, RefreshCw, SlidersHorizontal, User, X } from 'lucide-react';
 import {
   formatLocalizedRoomCode,
   getTranslations,
   localizeMpError,
   type LanguageCode,
 } from '../game/i18n';
-import type { MpSnapshot } from '../game/multiplayer';
+import {
+  NICKNAME_MAX_LEN,
+  sanitizeNickname,
+  validateNickname,
+  type MpSnapshot,
+} from '../game/multiplayer';
 import type { PerfMode, PerfTier } from '../game/perfGovernor';
 import type { GameState, RunStats } from '../game/types';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -27,9 +32,11 @@ interface GameOverlaysProps {
   bestScore: number;
   lastStats: RunStats | null;
   mp: MpSnapshot;
+  nickname: string;
   perf: PerfControlState;
   isMobile?: boolean;
   onChangeLanguage: (lang: LanguageCode) => void;
+  onChangeNickname: (name: string) => void;
   onStart: () => void;
   onJoinPublic: () => void;
   onHostPrivate: () => void;
@@ -49,9 +56,11 @@ export function GameOverlays({
   bestScore,
   lastStats,
   mp,
+  nickname,
   perf,
   isMobile = false,
   onChangeLanguage,
+  onChangeNickname,
   onStart,
   onJoinPublic,
   onHostPrivate,
@@ -65,9 +74,26 @@ export function GameOverlays({
   const [joinCode, setJoinCode] = useState('');
   const [copied, setCopied] = useState(false);
   const [perfOpen, setPerfOpen] = useState(false);
+  const [nicknameErrorKey, setNicknameErrorKey] = useState<'nicknameRequired' | 'nicknameTooShort' | null>(null);
+  const nicknameInputRef = useRef<HTMLInputElement | null>(null);
   const t = getTranslations(lang);
   const mpError = localizeMpError(lang, mp.errorMessage);
+  const nicknameError = nicknameErrorKey ? t.mp.errors[nicknameErrorKey] : null;
   const displayRoomCode = formatLocalizedRoomCode(lang, mp.roomCode);
+
+  const ensureValidNickname = (): boolean => {
+    const check = validateNickname(nickname);
+    if (!check.ok) {
+      setNicknameErrorKey(check.errorKey ?? 'nicknameRequired');
+      nicknameInputRef.current?.focus();
+      return false;
+    }
+    setNicknameErrorKey(null);
+    if (check.value !== nickname) {
+      onChangeNickname(check.value);
+    }
+    return true;
+  };
 
   if (state === 'playing') return null;
 
@@ -226,6 +252,58 @@ export function GameOverlays({
           </div>
 
           <div className="pointer-events-auto flex w-full flex-col gap-2">
+            {/* Nickname / Callsign required for multiplayer */}
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="mp-nickname-input"
+                className="font-mono-hud hud-text-shadow flex items-center gap-1.5 text-[10px] font-semibold tracking-[0.16em] text-zinc-300"
+              >
+                <User className="h-3 w-3 text-amber-400" />
+                {t.title.nicknameLabel}
+              </label>
+              <input
+                ref={nicknameInputRef}
+                id="mp-nickname-input"
+                type="text"
+                value={nickname}
+                maxLength={NICKNAME_MAX_LEN}
+                autoComplete="nickname"
+                disabled={isConnecting}
+                placeholder={t.title.nicknamePlaceholder}
+                aria-label={t.title.nicknameAria}
+                aria-invalid={Boolean(nicknameError)}
+                data-testid="mp-nickname-input"
+                onChange={(e) => {
+                  const cleaned = sanitizeNickname(e.target.value);
+                  onChangeNickname(cleaned);
+                  if (nicknameErrorKey && validateNickname(cleaned).ok) {
+                    setNicknameErrorKey(null);
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    ensureValidNickname();
+                  }
+                }}
+                className={`min-h-[42px] w-full border bg-zinc-950/82 px-3.5 text-sm font-medium tracking-[0.04em] text-white placeholder:font-mono-hud placeholder:text-[11px] placeholder:tracking-[0.12em] placeholder:text-zinc-500 focus:outline-none disabled:opacity-60 ${
+                  nicknameError
+                    ? 'border-red-500/80 focus:border-red-400'
+                    : 'border-white/25 focus:border-amber-400'
+                }`}
+              />
+              {nicknameError && (
+                <div
+                  role="alert"
+                  data-testid="mp-nickname-error"
+                  className="font-mono-hud border-l-2 border-red-500 bg-zinc-950/85 px-2.5 py-1 text-[11px] text-red-300"
+                >
+                  {nicknameError}
+                </div>
+              )}
+            </div>
+
             {/* 1. Public Quick Match */}
             <button
               type="button"
@@ -233,6 +311,7 @@ export function GameOverlays({
               data-mp="public"
               onClick={(e) => {
                 e.currentTarget.blur();
+                if (!ensureValidNickname()) return;
                 onJoinPublic();
               }}
               className="flex min-h-[46px] w-full cursor-pointer items-center justify-between bg-amber-500 px-5 py-2.5 font-display text-lg font-bold tracking-[0.12em] text-zinc-950 shadow-xl transition-colors hover:bg-amber-400 active:scale-[0.99] disabled:cursor-wait disabled:opacity-75"
@@ -257,6 +336,7 @@ export function GameOverlays({
               data-mp="private-host"
               onClick={(e) => {
                 e.currentTarget.blur();
+                if (!ensureValidNickname()) return;
                 onHostPrivate();
               }}
               className="flex min-h-[44px] w-full cursor-pointer items-center justify-between border border-white/25 bg-zinc-950/75 px-5 py-2 font-display text-base font-bold tracking-[0.12em] text-zinc-100 transition-colors hover:border-amber-400/60 hover:bg-zinc-900/90 disabled:cursor-wait disabled:opacity-75"
@@ -300,6 +380,7 @@ export function GameOverlays({
               onSubmit={(e) => {
                 e.preventDefault();
                 if (!isConnecting && joinCode.trim().length > 0) {
+                  if (!ensureValidNickname()) return;
                   onJoinPrivate(joinCode);
                 }
               }}
@@ -398,9 +479,10 @@ export function GameOverlays({
 
           {mp.active && (
             <div className="flex items-center justify-between border border-white/15 bg-black/35 px-3 py-2 font-mono-hud text-xs">
-              <div className="flex flex-col">
+              <div className="flex flex-col gap-0.5">
                 <span className="text-[10px] tracking-widest text-zinc-400">
                   {mp.role === 'host' ? t.pause.host : t.pause.client} · {mp.playerCount} {t.pause.player}
+                  {nickname.trim() ? ` · ${nickname.trim()}` : ''}
                 </span>
                 <span className="font-bold tracking-[0.16em] text-amber-300">{displayRoomCode}</span>
               </div>

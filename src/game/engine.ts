@@ -31,8 +31,13 @@ import {
 import {
   PeerMultiplayer,
   deriveNpcAnimState,
+  formatDistanceMeters,
+  getRemoteNameplateYOffset,
   lerpAngleRad,
+  loadSavedNickname,
   offlineMpSnapshot,
+  projectNameplateToScreen,
+  validateNickname,
   type MpSnapshot,
   type NpcAnimState,
   type NpcNetState,
@@ -285,6 +290,16 @@ interface RemotePlayerEntity {
   hitFlashTimer: number;
   koTimer: number;
   muzzleTimer: number;
+  // Pooled DOM overhead nameplate elements (zero React re-renders)
+  nameplateEl: HTMLDivElement;
+  distEl: HTMLDivElement;
+  nameEl: HTMLDivElement;
+  hpFillEl: HTMLDivElement;
+  lastDistText: string;
+  lastNameText: string;
+  lastHpPct: number;
+  lastAlive: boolean;
+  lastVisible: boolean;
 }
 
 interface WeaponState {
@@ -428,12 +443,14 @@ export class FpsGameEngine {
   private allHitboxes: THREE.Mesh[] = [];
   private remotePlayers = new Map<string, RemotePlayerEntity>();
   private remoteHitboxes: THREE.Mesh[] = [];
+  private nameplateLayer: HTMLDivElement | null = null;
   private mp!: PeerMultiplayer;
   private mpSnapshot: MpSnapshot = offlineMpSnapshot();
   private pendingRemoteNpcs: NpcNetState[] | null = null;
+  private pendingRemotePlayers: PlayerNetState[] | null = null;
   private actorLastMoveSpeed = new Map<string, number>();
   private localFiringVisualTimer = 0;
-  private playerCallsign = `Əsgər-${Math.floor(100 + Math.random() * 899)}`;
+  private playerCallsign = loadSavedNickname() || `Əsgər-${Math.floor(100 + Math.random() * 899)}`;
   private envMeshes: THREE.Object3D[] = [];
   private fxPools!: FxPoolManager;
 
@@ -696,7 +713,8 @@ export class FpsGameEngine {
             msg.weaponName || 'M4A1-X',
             shooterName,
             shooter?.x,
-            shooter?.z
+            shooter?.z,
+            true
           );
           this.mp.broadcast({
             type: 'hit_confirmed',
@@ -766,9 +784,24 @@ export class FpsGameEngine {
           this.startGame(true);
         }
       },
+      onRoleChange: (role) => {
+        if (role === 'host' && this.loadedAssets) {
+          if (this.actors.length === 0) {
+            this.spawnInitialSquads();
+          } else {
+            this.allHitboxes = [];
+            for (const a of this.actors) {
+              if (a.team === 'red') {
+                this.allHitboxes.push(...a.rig.hitboxes);
+              }
+            }
+          }
+        }
+      },
     });
 
     this.initScene();
+    this.initNameplateLayer();
     this.buildWorld();
     this.buildParticles();
     this.bindEvents();
@@ -788,6 +821,11 @@ export class FpsGameEngine {
           }
         } else {
           this.spawnInitialSquads();
+        }
+        if (this.pendingRemotePlayers) {
+          const pending = this.pendingRemotePlayers;
+          this.pendingRemotePlayers = null;
+          this.reconcileRemotePlayers(pending);
         }
         this._lowLightingCacheDirty = true;
         if (this.perfGov.tier === 'low') {
@@ -1806,6 +1844,18 @@ export class FpsGameEngine {
   }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
+    if (e.isComposing) return;
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
     const code = e.code;
     if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) {
       e.preventDefault();
@@ -2003,6 +2053,13 @@ export class FpsGameEngine {
   }
 
   // --- Public Multiplayer Entry Points ---
+  public setPlayerCallsign(rawName: string): void {
+    const check = validateNickname(rawName);
+    if (!check.ok) return;
+    this.playerCallsign = check.value;
+    this.mp?.pushLocalPlayerState();
+  }
+
   public async startPublicMatch(): Promise<void> {
     this.audio.unlock();
     const role = await this.mp.joinPublicMatch();
@@ -2023,7 +2080,7 @@ export class FpsGameEngine {
   public async joinPrivateMatch(code: string): Promise<boolean> {
     this.audio.unlock();
     const role = await this.mp.joinPrivateRoom(code);
-    if (role === 'client') {
+    if (role === 'host' || role === 'client') {
       this.startGame(true);
       return true;
     }
@@ -2127,9 +2184,17 @@ export class FpsGameEngine {
 
     if (!this.mp.isClient()) {
       this.spawnInitialSquads();
+      if (isMultiplayerSession && this.mp.isHost()) {
+        this.mp.broadcast({ type: 'match_reset' });
+      }
     } else if (this.pendingRemoteNpcs) {
       this.reconcileRemoteNpcs(this.pendingRemoteNpcs);
       this.pendingRemoteNpcs = null;
+    }
+    if (this.pendingRemotePlayers) {
+      const pending = this.pendingRemotePlayers;
+      this.pendingRemotePlayers = null;
+      this.reconcileRemotePlayers(pending);
     }
 
     if (this.perfGov.mode === 'auto') {
@@ -2140,6 +2205,9 @@ export class FpsGameEngine {
 
     document.body.dataset.state = 'playing';
     if (this.activeViewmodel) this.activeViewmodel.root.visible = true;
+    if (isMultiplayerSession && this.mp.isActive()) {
+      this.mp.pushLocalPlayerState();
+    }
     this.emitHud(true);
 
     this.safeRequestPointerLock();
@@ -2290,23 +2358,69 @@ export class FpsGameEngine {
     let hitSomething = false;
     if (hits.length > 0) {
       const hit = hits[0];
-      const actorId = hit.object.userData.actorId as string | undefined;
-      const actor = actorId ? this.actors.find((a) => a.id === actorId && a.alive) : undefined;
-      if (actor) {
-        hitSomething = true;
-        const tHud = getTranslations(this.language).hud;
-        const killed = this.damageActor(
-          actor,
-          spec.bayonetDamage,
-          false,
-          hasBayonet ? tHud.bayonetWeapon : tHud.meleeWeapon,
-          tHud.you,
-          this.playerX,
-          this.playerZ
-        );
-        this.hitMarker = killed ? 'kill' : 'hit';
-        this.hitMarkerAlpha = 1.0;
-        this.spawnImpactBurst(hit.point.x, hit.point.y, hit.point.z, 0xd8a88a, 4);
+      const remoteId = hit.object.userData.remotePlayerId as string | undefined;
+      if (remoteId) {
+        const rp = this.remotePlayers.get(remoteId);
+        if (rp && rp.alive) {
+          hitSomething = true;
+          const meleeLabel = hasBayonet ? getTranslations(this.language).hud.bayonetWeapon : getTranslations(this.language).hud.meleeWeapon;
+          if (this.mp.isClient()) {
+            this.mp.sendToHost({
+              type: 'hit',
+              targetId: remoteId,
+              damage: spec.bayonetDamage,
+              headshot: false,
+              weaponName: meleeLabel,
+              shooterId: this.mp.getPeerId(),
+            });
+          } else if (this.mp.isHost()) {
+            this.mp.sendToPeer(remoteId, {
+              type: 'player_damage',
+              targetId: remoteId,
+              damage: spec.bayonetDamage,
+              fromName: this.playerCallsign,
+              attackerX: this.playerX,
+              attackerZ: this.playerZ,
+            });
+          }
+          rp.hitFlashTimer = 0.065;
+          this.hitMarker = 'hit';
+          this.hitMarkerAlpha = 1.0;
+          this.spawnImpactBurst(hit.point.x, hit.point.y, hit.point.z, 0xd8a88a, 4);
+        }
+      } else {
+        const actorId = hit.object.userData.actorId as string | undefined;
+        const actor = actorId ? this.actors.find((a) => a.id === actorId && a.alive) : undefined;
+        if (actor) {
+          hitSomething = true;
+          const tHud = getTranslations(this.language).hud;
+          const meleeLabel = hasBayonet ? tHud.bayonetWeapon : tHud.meleeWeapon;
+          if (this.mp.isClient()) {
+            actor.hitFlashTimer = 0.065;
+            this.mp.sendToHost({
+              type: 'hit',
+              targetId: actor.id,
+              damage: spec.bayonetDamage,
+              headshot: false,
+              weaponName: meleeLabel,
+              shooterId: this.mp.getPeerId(),
+            });
+            this.hitMarker = 'hit';
+          } else {
+            const killed = this.damageActor(
+              actor,
+              spec.bayonetDamage,
+              false,
+              meleeLabel,
+              tHud.you,
+              this.playerX,
+              this.playerZ
+            );
+            this.hitMarker = killed ? 'kill' : 'hit';
+          }
+          this.hitMarkerAlpha = 1.0;
+          this.spawnImpactBurst(hit.point.x, hit.point.y, hit.point.z, 0xd8a88a, 4);
+        }
       }
     }
     this.audio.playMeleeSlash(hasBayonet, hitSomething);
@@ -2621,7 +2735,8 @@ export class FpsGameEngine {
     weaponName: string,
     killerLabel?: string,
     attackerX?: number,
-    attackerZ?: number
+    attackerZ?: number,
+    suppressNetBroadcast = false
   ): boolean {
     const tHud = getTranslations(this.language).hud;
     const resolvedKiller = killerLabel ?? tHud.you;
@@ -2683,16 +2798,17 @@ export class FpsGameEngine {
       } else {
         this.pushKillFeed(actor.name, tHud.ally, 'RPK', false, 'red');
       }
-      if (this.mp.isHost()) {
+      if (this.mp.isHost() && !suppressNetBroadcast) {
+        const isLocalKill = isLocalKillerLabel(resolvedKiller);
         this.mp.broadcast({
           type: 'hit_confirmed',
           targetId: actor.id,
           hp: 0,
           dead: true,
           headshot,
-          killerName: resolvedKiller,
+          killerName: isLocalKill ? this.playerCallsign : resolvedKiller,
           weaponName,
-          shooterId: isLocalKillerLabel(resolvedKiller) ? this.mp.getPeerId() : '',
+          shooterId: isLocalKill ? this.mp.getPeerId() : '',
         });
       }
       return true;
@@ -2835,12 +2951,24 @@ export class FpsGameEngine {
 
     // Splash damage to RED enemies inside blast radius
     const blastRadius = 7.8;
+    const grenadeLabel = getTranslations(this.language).hud.grenadeWeapon;
     for (const actor of this.actors) {
       if (!actor.alive || actor.team !== 'red') continue;
       const d = Math.hypot(actor.x - g.x, actor.z - g.z);
       if (d <= blastRadius) {
         const dmg = 160 * (1 - d / blastRadius) + 25;
-        this.damageActor(actor, dmg, false, getTranslations(this.language).hud.grenadeWeapon);
+        if (this.mp.isClient()) {
+          this.mp.sendToHost({
+            type: 'hit',
+            targetId: actor.id,
+            damage: Math.round(dmg),
+            headshot: false,
+            weaponName: grenadeLabel,
+            shooterId: this.mp.getPeerId(),
+          });
+        } else {
+          this.damageActor(actor, dmg, false, grenadeLabel);
+        }
       }
     }
 
@@ -2946,6 +3074,9 @@ export class FpsGameEngine {
       this.renderer.render(this.viewmodelScene, this.vmCamera);
       this.renderer.autoClear = true;
     }
+
+    // Update projected overhead nickname + distance tags directly via DOM (zero React churn)
+    this.updateRemoteNameplates();
 
     // Feed raw frame time (ms) into the 45+ FPS benchmark & dynamic fallback governor
     const perfResult = this.perfGov.recordFrame(rawDt * 1000, this.gameState === 'playing');
@@ -4652,8 +4783,8 @@ export class FpsGameEngine {
           targetZ: n.z,
           rethinkTimer: 0,
           crouching: false,
-          damage: 8,
-          speed: 3.4,
+          damage: n.archetype === 'heavy' ? 12 : n.archetype === 'rusher' ? 9 : 8,
+          speed: n.archetype === 'heavy' ? 2.8 : n.archetype === 'rusher' ? 4.3 : 3.4,
           respawnTimer: 0,
           tactic: 'advance',
           tacticTimer: 0,
@@ -4835,8 +4966,92 @@ export class FpsGameEngine {
     }
   }
 
+  private initNameplateLayer(): void {
+    if (this.nameplateLayer) return;
+    if (getComputedStyle(this.container).position === 'static') {
+      this.container.style.position = 'relative';
+    }
+    const layer = document.createElement('div');
+    layer.setAttribute('data-testid', 'remote-nameplate-layer');
+    layer.style.position = 'absolute';
+    layer.style.inset = '0';
+    layer.style.overflow = 'hidden';
+    layer.style.pointerEvents = 'none';
+    layer.style.zIndex = '12';
+    this.container.appendChild(layer);
+    this.nameplateLayer = layer;
+  }
+
+  private createRemoteNameplateDom(name: string, alive: boolean): {
+    nameplateEl: HTMLDivElement;
+    distEl: HTMLDivElement;
+    nameEl: HTMLDivElement;
+    hpFillEl: HTMLDivElement;
+  } {
+    this.initNameplateLayer();
+    const wrap = document.createElement('div');
+    wrap.setAttribute('data-testid', 'remote-player-nameplate');
+    wrap.style.position = 'absolute';
+    wrap.style.left = '0';
+    wrap.style.top = '0';
+    wrap.style.display = 'none';
+    wrap.style.flexDirection = 'column';
+    wrap.style.alignItems = 'center';
+    wrap.style.gap = '1px';
+    wrap.style.willChange = 'transform, opacity';
+    wrap.style.pointerEvents = 'none';
+    wrap.style.userSelect = 'none';
+    wrap.style.transformOrigin = 'bottom center';
+
+    const distEl = document.createElement('div');
+    distEl.className = 'font-mono-hud';
+    distEl.style.fontSize = '9px';
+    distEl.style.fontWeight = '600';
+    distEl.style.lineHeight = '1';
+    distEl.style.letterSpacing = '0.06em';
+    distEl.style.color = 'rgba(203, 226, 255, 0.9)';
+    distEl.style.textShadow = '0 1px 2px rgba(0,0,0,0.95), 0 0 6px rgba(0,0,0,0.8)';
+    distEl.textContent = '0 m';
+
+    const nameEl = document.createElement('div');
+    nameEl.style.fontFamily = "'Plus Jakarta Sans', system-ui, sans-serif";
+    nameEl.style.fontSize = '11px';
+    nameEl.style.fontWeight = '700';
+    nameEl.style.lineHeight = '1.15';
+    nameEl.style.letterSpacing = '0.03em';
+    nameEl.style.whiteSpace = 'nowrap';
+    nameEl.style.color = alive ? '#f2f7ff' : 'rgba(210, 214, 220, 0.6)';
+    nameEl.style.backgroundColor = 'rgba(10, 14, 20, 0.56)';
+    nameEl.style.padding = '1px 6px';
+    nameEl.style.borderRadius = '2px';
+    nameEl.style.textShadow = '0 1px 2px rgba(0,0,0,0.9)';
+    nameEl.textContent = name;
+
+    const hpTrack = document.createElement('div');
+    hpTrack.style.width = '36px';
+    hpTrack.style.height = '2px';
+    hpTrack.style.backgroundColor = 'rgba(8, 11, 16, 0.78)';
+    hpTrack.style.overflow = 'hidden';
+
+    const hpFillEl = document.createElement('div');
+    hpFillEl.style.width = alive ? '100%' : '0%';
+    hpFillEl.style.height = '100%';
+    hpFillEl.style.backgroundColor = '#38bdf8';
+    hpTrack.appendChild(hpFillEl);
+
+    wrap.appendChild(distEl);
+    wrap.appendChild(nameEl);
+    wrap.appendChild(hpTrack);
+    this.nameplateLayer?.appendChild(wrap);
+
+    return { nameplateEl: wrap, distEl, nameEl, hpFillEl };
+  }
+
   private reconcileRemotePlayers(players: PlayerNetState[]): void {
-    if (!this.loadedAssets) return;
+    if (!this.loadedAssets) {
+      this.pendingRemotePlayers = players;
+      return;
+    }
     const myId = this.mp.getPeerId();
     const seen = new Set<string>();
     let hitboxDirty = false;
@@ -4845,17 +5060,20 @@ export class FpsGameEngine {
       if (!p.id || p.id === myId) continue;
       seen.add(p.id);
       let rp = this.remotePlayers.get(p.id);
+      const displayName = (p.name || '').trim() || getTranslations(this.language).pause.player;
       if (!rp) {
         const rig = createRealSoldierRig(this.loadedAssets, `player-${p.id}`, 'blu', 'rifleman', this.textures, this.isSoftwareGl);
         for (const hb of rig.hitboxes) {
           hb.userData.remotePlayerId = p.id;
         }
         rig.root.position.set(p.x, p.y, p.z);
-        rig.root.rotation.y = p.yaw;
+        rig.root.rotation.y = p.yaw + Math.PI;
         this.scene.add(rig.root);
+        const dom = this.createRemoteNameplateDom(displayName, p.alive);
+        const hpPct = p.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((p.hp / p.maxHp) * 100))) : 0;
         rp = {
           id: p.id,
-          name: p.name || getTranslations(this.language).pause.player,
+          name: displayName,
           rig,
           x: p.x,
           y: p.y,
@@ -4874,12 +5092,21 @@ export class FpsGameEngine {
           hitFlashTimer: 0,
           koTimer: p.alive ? 0 : 0.5,
           muzzleTimer: 0,
+          nameplateEl: dom.nameplateEl,
+          distEl: dom.distEl,
+          nameEl: dom.nameEl,
+          hpFillEl: dom.hpFillEl,
+          lastDistText: '0 m',
+          lastNameText: displayName,
+          lastHpPct: hpPct,
+          lastAlive: p.alive,
+          lastVisible: false,
         };
         this.remotePlayers.set(p.id, rp);
         hitboxDirty = true;
       } else {
         const wasAlive = rp.alive;
-        rp.name = p.name || rp.name;
+        rp.name = displayName;
         rp.targetX = p.x;
         rp.targetY = p.y;
         rp.targetZ = p.z;
@@ -4892,6 +5119,7 @@ export class FpsGameEngine {
           rp.muzzleTimer = 0.08;
           rp.rig.recoilKick = 0.9;
           rp.rig.muzzleSprite.material.opacity = 0.92;
+          rp.rig.muzzleSprite.material.rotation = Math.random() * 6;
           rp.rig.muzzlePoint.getWorldPosition(_v1);
           this.audio.playGunshot(p.weaponId || 'm4a1x', Math.hypot(p.x - this.playerX, p.z - this.playerZ), false, {
             x: _v1.x,
@@ -4912,11 +5140,21 @@ export class FpsGameEngine {
       }
     }
 
+    const toRemove: string[] = [];
     this.remotePlayers.forEach((_, id) => {
       if (!seen.has(id)) {
-        this.removeRemotePlayer(id);
+        toRemove.push(id);
       }
     });
+    for (const id of toRemove) {
+      const rp = this.remotePlayers.get(id);
+      if (!rp) continue;
+      this.scene.remove(rp.rig.root);
+      rp.rig.dispose();
+      rp.nameplateEl.remove();
+      this.remotePlayers.delete(id);
+      hitboxDirty = true;
+    }
     if (hitboxDirty) {
       this.rebuildRemoteHitboxes();
     }
@@ -4927,6 +5165,7 @@ export class FpsGameEngine {
     if (!rp) return;
     this.scene.remove(rp.rig.root);
     rp.rig.dispose();
+    rp.nameplateEl.remove();
     this.remotePlayers.delete(peerId);
     this.rebuildRemoteHitboxes();
   }
@@ -4935,10 +5174,12 @@ export class FpsGameEngine {
     this.remotePlayers.forEach((rp) => {
       this.scene.remove(rp.rig.root);
       rp.rig.dispose();
+      rp.nameplateEl.remove();
     });
     this.remotePlayers.clear();
     this.remoteHitboxes = [];
     this.pendingRemoteNpcs = null;
+    this.pendingRemotePlayers = null;
   }
 
   private rebuildRemoteHitboxes(): void {
@@ -4971,11 +5212,20 @@ export class FpsGameEngine {
       }
 
       const dx = rp.targetX - rp.x;
+      const dy = rp.targetY - rp.y;
       const dz = rp.targetZ - rp.z;
-      rp.x += dx * posAlpha;
-      rp.y += (rp.targetY - rp.y) * posAlpha;
-      rp.z += dz * posAlpha;
-      rp.yaw = lerpAngleRad(rp.yaw, rp.targetYaw, yawAlpha);
+      // Snap instantly on large teleports/respawns instead of gliding across the map
+      if (Math.hypot(dx, dz) > 18 || Math.abs(dy) > 10) {
+        rp.x = rp.targetX;
+        rp.y = rp.targetY;
+        rp.z = rp.targetZ;
+        rp.yaw = rp.targetYaw;
+      } else {
+        rp.x += dx * posAlpha;
+        rp.y += dy * posAlpha;
+        rp.z += dz * posAlpha;
+        rp.yaw = lerpAngleRad(rp.yaw, rp.targetYaw, yawAlpha);
+      }
 
       rp.rig.root.position.set(rp.x, rp.y, rp.z);
       rp.rig.root.rotation.y = rp.yaw + Math.PI;
@@ -4994,12 +5244,80 @@ export class FpsGameEngine {
     });
   }
 
+  private updateRemoteNameplates(): void {
+    if (this.remotePlayers.size === 0) return;
+    const isPlaying = this.gameState === 'playing';
+    const vw = this.container.clientWidth || window.innerWidth;
+    const vh = this.container.clientHeight || window.innerHeight;
+    const distUnit = getTranslations(this.language).stats.meterUnit;
+
+    this.remotePlayers.forEach((rp) => {
+      if (!isPlaying) {
+        if (rp.lastVisible) {
+          rp.nameplateEl.style.display = 'none';
+          rp.lastVisible = false;
+        }
+        return;
+      }
+
+      // Compute anchor directly above the remote player's head
+      const yOffset = getRemoteNameplateYOffset(rp.crouching, rp.alive);
+      _v2.set(rp.x, rp.y + yOffset, rp.z);
+      const worldDist = Math.hypot(rp.x - this.playerX, rp.y - this.playerY, rp.z - this.playerZ);
+      _v2.project(this.camera);
+
+      const proj = projectNameplateToScreen(_v2.x, _v2.y, _v2.z, vw, vh);
+      if (!proj.visible) {
+        if (rp.lastVisible) {
+          rp.nameplateEl.style.display = 'none';
+          rp.lastVisible = false;
+        }
+        return;
+      }
+
+      if (!rp.lastVisible) {
+        rp.nameplateEl.style.display = 'flex';
+        rp.lastVisible = true;
+      }
+
+      const distText = formatDistanceMeters(worldDist, distUnit);
+      if (distText !== rp.lastDistText) {
+        rp.lastDistText = distText;
+        rp.distEl.textContent = distText;
+      }
+      if (rp.name !== rp.lastNameText) {
+        rp.lastNameText = rp.name;
+        rp.nameEl.textContent = rp.name;
+      }
+
+      const hpPct = rp.alive && rp.maxHp > 0 ? Math.max(0, Math.min(100, Math.round((rp.hp / rp.maxHp) * 100))) : 0;
+      if (hpPct !== rp.lastHpPct || rp.alive !== rp.lastAlive) {
+        rp.lastHpPct = hpPct;
+        rp.lastAlive = rp.alive;
+        rp.hpFillEl.style.width = `${hpPct}%`;
+        rp.hpFillEl.style.backgroundColor = !rp.alive
+          ? '#64748b'
+          : hpPct < 35
+            ? '#f87171'
+            : '#38bdf8';
+        rp.nameEl.style.color = rp.alive ? '#f2f7ff' : 'rgba(210, 214, 220, 0.58)';
+      }
+
+      const fade = !rp.alive ? 0.5 : worldDist > 160 ? 0.72 : 1.0;
+      const scale = worldDist > 90 ? 0.88 : worldDist > 45 ? 0.94 : 1.0;
+      rp.nameplateEl.style.opacity = String(fade);
+      rp.nameplateEl.style.transform = `translate3d(${proj.x.toFixed(1)}px, ${proj.y.toFixed(1)}px, 0) translate(-50%, -100%) scale(${scale})`;
+    });
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     this.mp?.disconnect(false);
     this.clearRemotePlayers();
+    this.nameplateLayer?.remove();
+    this.nameplateLayer = null;
     this.resizeObserver?.disconnect();
     window.removeEventListener('keydown', this.handleKeyDown);
     window.removeEventListener('keyup', this.handleKeyUp);
