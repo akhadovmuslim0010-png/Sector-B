@@ -181,7 +181,7 @@ export function GameOverlays({
   if (state === 'title') {
     return (
       <div
-        className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-12"
+        className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between overflow-y-auto p-6 sm:p-12"
         style={{
           paddingTop: 'max(1.5rem, env(safe-area-inset-top))',
           paddingBottom: 'max(1.5rem, env(safe-area-inset-bottom))',
@@ -538,15 +538,25 @@ export function GameOverlays({
 
             {/* Live connection feedback / error */}
             {mp.status === 'connecting' && (
-              <div className="font-mono-hud hud-text-shadow flex items-center gap-2 pt-0.5 text-[11px] tracking-wider text-amber-300">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                <span>
-                  {mp.mode === 'public'
-                    ? t.title.connectingPublic
-                    : mp.mode === 'private_host'
-                      ? `${t.title.creatingPrivate} (${displayRoomCode})...`
-                      : `${t.title.joiningRoom} (${displayRoomCode})...`}
+              <div className="font-mono-hud hud-text-shadow flex items-center justify-between gap-2 pt-0.5 text-[11px] tracking-wider text-amber-300">
+                <span className="flex items-center gap-2">
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  <span>
+                    {mp.mode === 'public'
+                      ? t.title.connectingPublic
+                      : mp.mode === 'private_host'
+                        ? `${t.title.creatingPrivate} (${displayRoomCode})...`
+                        : `${t.title.joiningRoom} (${displayRoomCode})...`}
+                  </span>
                 </span>
+                <button
+                  type="button"
+                  data-testid="lobby-cancel-btn"
+                  onClick={onReturnTitle}
+                  className="cursor-pointer border border-white/25 bg-zinc-950/75 px-2.5 py-1 text-[10px] font-semibold tracking-wider text-zinc-200 transition-colors hover:border-red-400/60 hover:bg-red-500/20 hover:text-white"
+                >
+                  {t.mp.lobbyLeave}
+                </button>
               </div>
             )}
             {mp.status === 'error' && mpError && (

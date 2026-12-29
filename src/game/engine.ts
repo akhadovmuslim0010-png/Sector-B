@@ -2199,7 +2199,11 @@ export class FpsGameEngine {
   public async startPublicMatch(targetPlayers: LobbySize = 2): Promise<void> {
     this.audio.unlock();
     const role = await this.mp.joinPublicMatch(targetPlayers);
-    if ((role === 'host' || role === 'client') && !this.mp.getSnapshot().inLobby) {
+    if (
+      (role === 'host' || role === 'client') &&
+      !this.mp.getSnapshot().inLobby &&
+      this.gameState !== 'playing'
+    ) {
       this.startGame(true);
     }
   }

@@ -193,6 +193,10 @@ export type MpPacket =
       type: 'role_change';
       role: 'host' | 'client';
       leaderId: string;
+    }
+  | {
+      type: 'set_lobby_size';
+      targetPlayers: LobbySize;
     };
 
 // Minimal PeerJS 1.5.2 global ambient types (no npm package required)
@@ -556,7 +560,7 @@ export interface PeerMultiplayerCallbacks {
 
 type TransportKind = 'none' | 'ws' | 'peerjs';
 
-const WS_CONNECT_TIMEOUT_MS = 10000;
+const WS_CONNECT_TIMEOUT_MS = 4500;
 const WS_MAX_RECONNECT_ATTEMPTS = 4;
 const WS_PING_INTERVAL_MS = 12000;
 
@@ -589,6 +593,7 @@ export class PeerMultiplayer {
   private clientConns = new Map<string, PeerJsDataConnection>();
   private clientStates = new Map<string, PlayerNetState>();
   private clientLastSeen = new Map<string, number>();
+  private peerLobbyStarted = false;
   private syncTimer: number | null = null;
   private lastNpcBroadcastAt = 0;
   private lastPruneAt = 0;
@@ -663,6 +668,14 @@ export class PeerMultiplayer {
     }
     if (this.transport === 'ws' && this.ws && this.ws.readyState === WebSocket.OPEN && this.status.inLobby) {
       this.sendWs({ type: 'set_lobby_size', targetPlayers: safeSize }, false);
+      return;
+    }
+    if (this.transport === 'peerjs' && this.status.mode === 'public' && this.status.inLobby) {
+      if (this.status.role === 'host') {
+        this.syncPeerPublicLobby();
+      } else if (this.status.role === 'client' && this.hostConn && this.hostConn.open) {
+        this.safeSend(this.hostConn, { type: 'set_lobby_size', targetPlayers: safeSize }, false);
+      }
     }
   }
 
@@ -1195,7 +1208,7 @@ export class PeerMultiplayer {
           this.wsReconnectTimer = window.setTimeout(() => {
             this.wsReconnectTimer = null;
             if (seq !== this.sessionSeq || !this.wsDesiredJoin) return;
-            void this.connectViaWebSocket(target.mode, target.roomCode, seq, true).then((res) => {
+            void this.connectViaWebSocket(target.mode, target.roomCode, seq, true, target.targetPlayers).then((res) => {
               if (seq !== this.sessionSeq) return;
               if (res.status === 'unavailable') {
                 if (this.wsReconnectAttempts < WS_MAX_RECONNECT_ATTEMPTS && this.wsDesiredJoin) {
@@ -1248,7 +1261,7 @@ export class PeerMultiplayer {
     this.wsReconnectTimer = window.setTimeout(() => {
       this.wsReconnectTimer = null;
       if (seq !== this.sessionSeq || !this.wsDesiredJoin) return;
-      void this.connectViaWebSocket(target.mode, target.roomCode, seq, true).then((res) => {
+      void this.connectViaWebSocket(target.mode, target.roomCode, seq, true, target.targetPlayers).then((res) => {
         if (seq !== this.sessionSeq) return;
         if (res.status === 'unavailable') {
           this.scheduleWsRetry(seq);
@@ -1329,12 +1342,102 @@ export class PeerMultiplayer {
     }
   }
 
+  private collectPeerLobbyPlayers(): LobbyPlayerInfo[] {
+    const local = this.cb.getLocalPlayerState(this.status.peerId);
+    const list: LobbyPlayerInfo[] = [];
+    if (this.status.peerId) {
+      list.push({
+        id: this.status.peerId,
+        name: local.name || 'Host',
+        isHost: true,
+      });
+    }
+    this.clientConns.forEach((_conn, peerId) => {
+      if (!peerId || peerId === this.status.peerId) return;
+      const st = this.clientStates.get(peerId);
+      list.push({
+        id: peerId,
+        name: st?.name || 'Player',
+        isHost: false,
+      });
+    });
+    return list;
+  }
+
+  private buildPeerLobbyCounts(players: LobbyPlayerInfo[], target: LobbySize): LobbyCounts {
+    const counts: LobbyCounts = { 2: 0, 3: 0, 4: 0 };
+    counts[target] = players.length;
+    return counts;
+  }
+
+  private syncPeerPublicLobby(): void {
+    if (this.transport !== 'peerjs' || this.status.role !== 'host' || this.status.mode !== 'public') {
+      return;
+    }
+    if (this.peerLobbyStarted) return;
+
+    const target = this.status.lobbyTarget;
+    const lobbyPlayers = this.collectPeerLobbyPlayers();
+    const counts = this.buildPeerLobbyCounts(lobbyPlayers, target);
+
+    if (lobbyPlayers.length >= target) {
+      this.peerLobbyStarted = true;
+      const players = this.collectAllPlayerStates();
+      this.updateStatus({
+        inLobby: false,
+        lobbyPlayers,
+        lobbyCounts: { 2: 0, 3: 0, 4: 0 },
+        playerCount: Math.max(1, players.length),
+        errorMessage: null,
+      });
+      const startPacket: Extract<MpPacket, { type: 'match_start' }> = {
+        type: 'match_start',
+        roomCode: this.status.roomCode,
+        targetPlayers: target,
+        leaderId: this.status.peerId,
+        players,
+      };
+      this.broadcast(startPacket, false);
+      this.cb.onPlayersSync?.(players);
+      this.cb.onMatchStart?.(startPacket);
+      return;
+    }
+
+    this.updateStatus({
+      inLobby: true,
+      lobbyPlayers,
+      lobbyCounts: counts,
+      playerCount: Math.max(1, lobbyPlayers.length),
+    });
+    this.broadcast(
+      {
+        type: 'lobby_update',
+        targetPlayers: target,
+        leaderId: this.status.peerId,
+        players: lobbyPlayers,
+        counts,
+      },
+      false
+    );
+  }
+
   private becomeHost(id: string, roomCode: string, mode: MpMode): void {
     const peer = this.peer;
     if (!peer) return;
 
     this.lastNpcBroadcastAt = 0;
     this.lastPruneAt = Date.now();
+    const isPublicLobby = mode === 'public';
+    this.peerLobbyStarted = !isPublicLobby;
+    const localName = this.cb.getLocalPlayerState(id).name || 'Host';
+    const initialTarget = this.status.lobbyTarget;
+    const initialLobbyPlayers: LobbyPlayerInfo[] = isPublicLobby
+      ? [{ id, name: localName, isHost: true }]
+      : [];
+    const initialLobbyCounts: LobbyCounts = isPublicLobby
+      ? this.buildPeerLobbyCounts(initialLobbyPlayers, initialTarget)
+      : { 2: 0, 3: 0, 4: 0 };
+
     this.updateStatus({
       active: true,
       role: 'host',
@@ -1344,6 +1447,10 @@ export class PeerMultiplayer {
       peerId: id,
       playerCount: 1,
       errorMessage: null,
+      inLobby: isPublicLobby,
+      lobbyTarget: initialTarget,
+      lobbyPlayers: initialLobbyPlayers,
+      lobbyCounts: initialLobbyCounts,
     });
 
     peer.on('connection', (conn: PeerJsDataConnection) => {
@@ -1390,6 +1497,14 @@ export class PeerMultiplayer {
       }
     }
     const players = this.collectAllPlayerStates();
+    const lobbyPlayers = this.collectPeerLobbyPlayers();
+    const isPublicWaiting = this.status.mode === 'public' && !this.peerLobbyStarted;
+    const willStartNow = isPublicWaiting && lobbyPlayers.length >= this.status.lobbyTarget;
+    const target = this.status.lobbyTarget;
+    const counts = isPublicWaiting
+      ? this.buildPeerLobbyCounts(lobbyPlayers, target)
+      : { 2: 0, 3: 0, 4: 0 };
+
     this.updateStatus({ playerCount: Math.max(1 + this.clientConns.size, players.length) });
 
     // Send full initial world snapshot to the newly connected client
@@ -1405,11 +1520,20 @@ export class PeerMultiplayer {
       redScore: world.redScore,
       captureProgress: world.captureProgress,
       objectiveTimer: world.objectiveTimer,
+      inLobby: isPublicWaiting && !willStartNow,
+      started: this.peerLobbyStarted || willStartNow,
+      targetPlayers: target,
+      lobbyPlayers,
+      lobbyCounts: counts,
     };
     this.safeSend(conn, welcome, false);
 
     // Immediately inform all clients of the active roster so newcomers appear right away
     this.broadcastPlayersNow();
+
+    if (isPublicWaiting) {
+      this.syncPeerPublicLobby();
+    }
   }
 
   private registerClientConnection(conn: PeerJsDataConnection): void {
@@ -1454,6 +1578,16 @@ export class PeerMultiplayer {
           prev.alive !== nextState.alive;
         if (isRosterChange) {
           this.broadcastPlayersNow();
+          if (this.status.mode === 'public' && !this.peerLobbyStarted) {
+            this.syncPeerPublicLobby();
+          }
+        }
+      } else if (msg.type === 'set_lobby_size') {
+        if (this.status.mode === 'public' && !this.peerLobbyStarted) {
+          const safeSize: LobbySize =
+            msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : 2;
+          this.updateStatus({ lobbyTarget: safeSize });
+          this.syncPeerPublicLobby();
         }
       } else if (msg.type === 'hit') {
         this.cb.onHitRequest?.(msg, conn.peer);
@@ -1485,6 +1619,9 @@ export class PeerMultiplayer {
     this.updateStatus({ playerCount: Math.max(1 + this.clientConns.size, players.length) });
     this.broadcast({ type: 'peer_left', peerId }, false);
     this.broadcastPlayersNow();
+    if (this.status.mode === 'public' && !this.peerLobbyStarted) {
+      this.syncPeerPublicLobby();
+    }
     this.cb.onPeerLeft?.(peerId);
   }
 
@@ -1548,6 +1685,7 @@ export class PeerMultiplayer {
             done('offline');
             return;
           }
+          const isPublic = mode === 'public';
           this.updateStatus({
             active: true,
             role: 'client',
@@ -1557,6 +1695,7 @@ export class PeerMultiplayer {
             peerId: myId,
             playerCount: 2,
             errorMessage: null,
+            inLobby: isPublic,
           });
 
           // Send immediate hello packet carrying nickname & spawn position so earlier players see us immediately
@@ -1653,10 +1792,26 @@ export class PeerMultiplayer {
     if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
     if (msg.type === 'welcome') {
       const assignedId = msg.assignedId || this.status.peerId;
+      const hasLobbyState = msg.inLobby !== undefined || msg.started !== undefined;
+      const nextInLobby = hasLobbyState
+        ? Boolean(msg.inLobby) && !msg.started
+        : this.status.inLobby;
+      const nextTarget: LobbySize =
+        msg.targetPlayers === 3
+          ? 3
+          : msg.targetPlayers === 4
+            ? 4
+            : msg.targetPlayers === 2
+              ? 2
+              : this.status.lobbyTarget;
       this.updateStatus({
         peerId: assignedId,
         roomCode: msg.roomCode || this.status.roomCode,
         playerCount: Math.max(1, msg.players.length),
+        inLobby: nextInLobby,
+        lobbyTarget: nextTarget,
+        lobbyPlayers: Array.isArray(msg.lobbyPlayers) ? msg.lobbyPlayers : this.status.lobbyPlayers,
+        lobbyCounts: msg.lobbyCounts ? { ...msg.lobbyCounts } : this.status.lobbyCounts,
       });
       // Echo our state once more using the exact ID the Host tracks us under
       if (this.hostConn && this.hostConn.open) {
@@ -1670,6 +1825,37 @@ export class PeerMultiplayer {
         );
       }
       this.cb.onWelcome?.(msg);
+      if (this.status.mode === 'public' && msg.started === true && !nextInLobby) {
+        this.cb.onMatchStart?.({
+          type: 'match_start',
+          roomCode: msg.roomCode || this.status.roomCode,
+          targetPlayers: nextTarget,
+          leaderId: '',
+          players: msg.players,
+        });
+      }
+    } else if (msg.type === 'lobby_update') {
+      const nextTarget: LobbySize =
+        msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : 2;
+      this.updateStatus({
+        inLobby: true,
+        lobbyTarget: nextTarget,
+        lobbyPlayers: Array.isArray(msg.players) ? msg.players : [],
+        lobbyCounts: msg.counts ? { ...msg.counts } : this.status.lobbyCounts,
+        playerCount: Math.max(1, Array.isArray(msg.players) ? msg.players.length : 1),
+      });
+    } else if (msg.type === 'match_start') {
+      const nextTarget: LobbySize =
+        msg.targetPlayers === 3 ? 3 : msg.targetPlayers === 4 ? 4 : 2;
+      this.updateStatus({
+        inLobby: false,
+        roomCode: msg.roomCode || this.status.roomCode,
+        lobbyTarget: nextTarget,
+        playerCount: Math.max(1, msg.players.length),
+        errorMessage: null,
+      });
+      this.cb.onPlayersSync?.(msg.players);
+      this.cb.onMatchStart?.(msg);
     } else if (msg.type === 'npcs_sync') {
       this.cb.onNpcsSync?.(msg);
     } else if (msg.type === 'players_sync') {
@@ -1833,6 +2019,7 @@ export class PeerMultiplayer {
     this.clientConns.clear();
     this.clientStates.clear();
     this.clientLastSeen.clear();
+    this.peerLobbyStarted = false;
 
     if (this.hostConn) {
       try {

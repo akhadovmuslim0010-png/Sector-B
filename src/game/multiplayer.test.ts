@@ -486,3 +486,121 @@ test('dead enemies and dropped weapons despawn after 10 seconds', () => {
   assert.equal(shouldDespawnDeadEnemy('red', false, 10.0), true);
   assert.equal(shouldDespawnDeadEnemy('blu', false, 15), false);
 });
+
+test('PeerMultiplayer PeerJS fallback opens public waiting lobby (2/3/4), syncs lobby_update, and starts when full', async () => {
+  type Handler = (...args: any[]) => void;
+  class FakeConn {
+    peer: string;
+    open: boolean;
+    sent: MpPacket[] = [];
+    handlers = new Map<string, Handler[]>();
+    constructor(peer: string, open = true) {
+      this.peer = peer;
+      this.open = open;
+    }
+    on(event: string, cb: Handler) {
+      const list = this.handlers.get(event) ?? [];
+      list.push(cb);
+      this.handlers.set(event, list);
+    }
+    emit(event: string, ...args: any[]) {
+      for (const cb of this.handlers.get(event) ?? []) cb(...args);
+    }
+    send(data: unknown) {
+      this.sent.push(data as MpPacket);
+    }
+    close() {
+      this.open = false;
+      this.emit('close');
+    }
+  }
+
+  let latestHostPeer: FakePeer | null = null;
+  class FakePeer {
+    id: string;
+    destroyed = false;
+    handlers = new Map<string, Handler[]>();
+    constructor(id?: string) {
+      this.id = id || 'anon';
+      latestHostPeer = this;
+      queueMicrotask(() => this.emit('open', this.id));
+    }
+    on(event: string, cb: Handler) {
+      const list = this.handlers.get(event) ?? [];
+      list.push(cb);
+      this.handlers.set(event, list);
+    }
+    emit(event: string, ...args: any[]) {
+      for (const cb of this.handlers.get(event) ?? []) cb(...args);
+    }
+    connect() {
+      return new FakeConn(GLOBAL_ROOM_ID, true);
+    }
+    destroy() {
+      this.destroyed = true;
+    }
+  }
+
+  const prevWindow = (globalThis as any).window;
+  (globalThis as any).window = {
+    Peer: FakePeer,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+
+  let startedCount = 0;
+  const mp = new PeerMultiplayer({
+    onStatusChange: () => {},
+    getLocalPlayerState: (peerId) => makePlayer(peerId, 'Lider'),
+    getHostWorldState: () => ({
+      npcs: [],
+      wave: 1,
+      bluScore: 0,
+      redScore: 0,
+      captureProgress: 0,
+      objectiveTimer: 45,
+    }),
+    onMatchStart: () => {
+      startedCount += 1;
+    },
+  });
+
+  try {
+    const role = await mp.joinPublicMatch(3);
+    assert.equal(role, 'host');
+    const hostSnap = mp.getSnapshot();
+    assert.equal(hostSnap.inLobby, true);
+    assert.equal(hostSnap.lobbyTarget, 3);
+    assert.equal(hostSnap.lobbyPlayers.length, 1);
+    assert.equal(hostSnap.lobbyCounts[3], 1);
+    assert.equal(startedCount, 0);
+
+    const hostPeer = latestHostPeer as FakePeer | null;
+    assert.ok(hostPeer);
+    const connA = new FakeConn('client-a', true);
+    hostPeer.emit('connection', connA);
+    connA.emit('data', { type: 'player_hello', state: makePlayer('client-a', 'Əli', 2, 3) });
+
+    const waitingSnap = mp.getSnapshot();
+    assert.equal(waitingSnap.inLobby, true);
+    assert.equal(waitingSnap.lobbyPlayers.length, 2);
+    assert.deepEqual(
+      waitingSnap.lobbyPlayers.map((p) => p.name).sort(),
+      ['Lider', 'Əli'].sort()
+    );
+    assert.equal(startedCount, 0);
+    assert.ok(connA.sent.some((p) => p.type === 'lobby_update'));
+
+    // Switching queue 3 -> 2 while 2 players are already waiting starts the match immediately
+    mp.setPublicLobbySize(2);
+    assert.equal(mp.getSnapshot().inLobby, false);
+    assert.equal(startedCount, 1);
+    assert.ok(connA.sent.some((p) => p.type === 'match_start'));
+  } finally {
+    mp.disconnect(false);
+    (globalThis as any).window = prevWindow;
+  }
+});
+
